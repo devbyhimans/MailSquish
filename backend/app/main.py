@@ -1,20 +1,26 @@
-"""MailSquish FastAPI application — webhooks, cron, sandbox simulator, and dashboard APIs."""
+"""MailSquish FastAPI application — Google OAuth cookie auth, webhooks, cron, simulator, and APIs."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
+import logging
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 
 from app.config import Settings, get_settings
 from app.db import InMemoryDemoStore, create_store, extract_email_and_domain
-from app.gmail_client import GmailClient
+from app.gmail_client import AI_FILTERED_LABEL, GmailClient
 from app.llm_router import LLMRouter
 from app.schemas import (
     EmailPayload,
@@ -29,14 +35,27 @@ from app.schemas import (
     TelegramWebhookPayload,
 )
 from app.security import (
-    NeonAuthError,
+    OAUTH_STATE_COOKIE_NAME,
+    OAUTH_STATE_MAX_AGE_SECONDS,
+    SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECONDS,
     OIDCVerificationError,
+    SessionAuthError,
+    create_session_token,
     decrypt_token_dict,
-    verify_neon_auth_jwt,
+    encrypt_token_dict,
     verify_pubsub_oidc,
+    verify_session_token,
 )
 from app.telegram import TelegramNotifier, handle_telegram_callback
 from app.worker import TriageWorker
+
+logger = logging.getLogger("mailsquish.api")
+
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+GOOGLE_OAUTH_SCOPES = "openid email profile https://www.googleapis.com/auth/gmail.modify"
 
 # Realistic preset emails for the interactive sandbox simulator
 SIMULATOR_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -84,6 +103,43 @@ SIMULATOR_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _set_session_cookie(response: Response, token: str, settings: Settings) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_MAX_AGE_SECONDS,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: Response, settings: Settings) -> None:
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+        path="/",
+    )
+
+
+def _safe_user_response(user: Dict[str, Any]) -> Dict[str, Any]:
+    """Serialize safe user fields without ever exposing raw or encrypted OAuth tokens."""
+    watch_exp = user.get("watch_expires_at")
+    return {
+        "id": str(user["id"]),
+        "email": user["email"],
+        "display_name": user.get("display_name", ""),
+        "interests_prompt": user.get("interests_prompt", ""),
+        "gmail_connected": bool(user.get("oauth_token_enc")),
+        "telegram_connected": bool(user.get("telegram_chat_id")),
+        "watch_expires_at": watch_exp.isoformat() if hasattr(watch_exp, "isoformat") else watch_exp,
+        "is_active": bool(user.get("is_active", True)),
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -122,11 +178,12 @@ def create_app(
     settings = settings_override or get_settings()
     application = FastAPI(
         title="MailSquish API",
-        version="1.0.0",
-        description="Push-driven, queue-worker AI Gmail triage API with circuit-breaking LLM router.",
+        version="2.0.0",
+        description="Push-driven AI Gmail triage API with Google OAuth HttpOnly session cookies.",
         lifespan=lifespan,
     )
 
+    # Strict CORS: explicit origin allowlist only (never "*" with credentials)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -154,37 +211,23 @@ def create_app(
     def _get_router(request: Request) -> LLMRouter:
         return request.app.state.llm_router
 
-    async def _get_active_user(request: Request) -> Dict[str, Any]:
+    async def get_current_user(request: Request) -> Dict[str, Any]:
+        """Strictly authenticate via signed HttpOnly session cookie."""
         cfg = _get_settings(request)
         store = _get_store(request)
-        auth_header = request.headers.get("authorization")
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        try:
+            claims = verify_session_token(cookie_val, cfg)
+        except SessionAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
-        # If a Bearer token is supplied, ALWAYS verify it against Neon Auth JWKS
-        if auth_header:
-            try:
-                claims = verify_neon_auth_jwt(auth_header, cfg)
-            except NeonAuthError as exc:
-                raise HTTPException(status_code=401, detail=str(exc)) from exc
-            return await store.get_or_create_user_by_auth_id(
-                auth_user_id=str(claims["sub"]),
-                email=claims.get("email"),
-                display_name=str(claims.get("name", "")),
-            )
-
-        # No Bearer token: strictly require auth in production (DEMO_MODE=false)
-        if not cfg.demo_mode:
-            raise HTTPException(
-                status_code=401,
-                detail="Authentication required: provide Authorization: Bearer <Neon Auth JWT>",
-            )
-
-        user = await store.get_user_by_email("demo@mailsquish.local")
+        user = await store.get_user_by_id(claims["user_id"])
         if user is None:
-            user = await store.ensure_demo_user()
+            raise HTTPException(status_code=401, detail="Session user no longer exists")
         return user
 
     # =========================================================================
-    # Health
+    # Public Health Check
     # =========================================================================
 
     @application.get("/health")
@@ -194,7 +237,11 @@ def create_app(
         if isinstance(store, InMemoryDemoStore):
             store_type = "in_memory"
         elif getattr(store, "is_neon", False):
-            store_type = "neon_postgres" if not getattr(store, "redis_connected", False) else "neon_postgres_redis"
+            store_type = (
+                "neon_postgres"
+                if not getattr(store, "redis_connected", False)
+                else "neon_postgres_redis"
+            )
         else:
             store_type = "postgres_redis"
         payload: Dict[str, Any] = {
@@ -208,7 +255,174 @@ def create_app(
         return payload
 
     # =========================================================================
-    # Push-Driven Gmail Ingestion Webhook
+    # Google OAuth 2.0 + Signed HttpOnly Session Cookies
+    # =========================================================================
+
+    @application.get("/auth/google")
+    async def auth_google(request: Request) -> RedirectResponse:
+        cfg = _get_settings(request)
+        if not cfg.google_client_id or not cfg.google_redirect_uri:
+            raise HTTPException(
+                status_code=503,
+                detail="Google OAuth is not configured (set GOOGLE_CLIENT_ID and GOOGLE_REDIRECT_URI).",
+            )
+        state = secrets.token_urlsafe(32)
+        params = {
+            "client_id": cfg.google_client_id,
+            "redirect_uri": cfg.google_redirect_uri,
+            "response_type": "code",
+            "scope": GOOGLE_OAUTH_SCOPES,
+            "access_type": "offline",
+            "prompt": "consent",
+            "include_granted_scopes": "true",
+            "state": state,
+        }
+        redirect_resp = RedirectResponse(
+            url=f"{GOOGLE_AUTH_URL}?{urlencode(params)}",
+            status_code=302,
+        )
+        redirect_resp.set_cookie(
+            key=OAUTH_STATE_COOKIE_NAME,
+            value=state,
+            max_age=OAUTH_STATE_MAX_AGE_SECONDS,
+            httponly=True,
+            secure=cfg.cookie_secure,
+            samesite=cfg.cookie_samesite,
+            path="/",
+        )
+        return redirect_resp
+
+    @application.get("/auth/google/callback")
+    async def auth_google_callback(
+        request: Request,
+        code: Optional[str] = Query(default=None),
+        state: Optional[str] = Query(default=None),
+        error: Optional[str] = Query(default=None),
+    ) -> RedirectResponse:
+        cfg = _get_settings(request)
+        store = _get_store(request)
+
+        if error:
+            raise HTTPException(status_code=400, detail=f"Google OAuth error: {error}")
+
+        expected_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+        if (
+            not state
+            or not expected_state
+            or not hmac.compare_digest(state, expected_state)
+        ):
+            raise HTTPException(status_code=400, detail="Invalid or missing OAuth state")
+
+        if not code:
+            raise HTTPException(status_code=400, detail="Missing OAuth authorization code")
+
+        if not cfg.google_client_id or not cfg.google_client_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="Google OAuth credentials are not configured.",
+            )
+
+        # Exchange code for tokens + fetch Google user profile
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            tok_resp = await client.post(
+                GOOGLE_TOKEN_URL,
+                data={
+                    "code": code,
+                    "client_id": cfg.google_client_id,
+                    "client_secret": cfg.google_client_secret,
+                    "redirect_uri": cfg.google_redirect_uri,
+                    "grant_type": "authorization_code",
+                },
+            )
+            if tok_resp.status_code != 200:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Failed to exchange Google OAuth code (HTTP {tok_resp.status_code})",
+                )
+            token_bundle = tok_resp.json()
+            access_token = token_bundle.get("access_token")
+            if not access_token:
+                raise HTTPException(
+                    status_code=400, detail="Google token response missing access_token"
+                )
+
+            profile_resp = await client.get(
+                GOOGLE_USERINFO_URL,
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if profile_resp.status_code != 200:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Failed to fetch Google profile (HTTP {profile_resp.status_code})",
+                )
+            profile = profile_resp.json()
+
+        email = str(profile.get("email", "")).strip().lower()
+        if not email:
+            raise HTTPException(status_code=400, detail="Google profile missing email")
+        display_name = str(profile.get("name", "")).strip()
+
+        # Encrypt token bundle with AES-256-GCM before storing in Postgres
+        enc_blob = encrypt_token_dict(token_bundle, cfg.resolved_encryption_key())
+        user = await store.create_user(
+            email=email,
+            display_name=display_name,
+            oauth_token_enc=enc_blob,
+        )
+
+        # Best-effort label setup & Gmail watch registration (never blocks login)
+        factory = getattr(request.app.state, "gmail_client_factory", GmailClient)
+        gmail_client: Optional[GmailClient] = None
+        try:
+            gmail_client = factory(access_token)
+            await gmail_client.ensure_label(AI_FILTERED_LABEL)
+            if cfg.google_pubsub_topic:
+                new_hid, new_exp = await gmail_client.renew_watch(cfg.google_pubsub_topic)
+                await store.update_user_watch_expiry(user["id"], new_exp, new_hid)
+        except Exception as exc:
+            logger.warning("Post-login Gmail setup skipped for %s: %s", email, exc)
+        finally:
+            if gmail_client is not None:
+                await gmail_client.aclose()
+
+        session_token = create_session_token(user["id"], user["email"], cfg)
+        frontend_target = f"{cfg.frontend_url.rstrip('/')}/"
+        resp = RedirectResponse(url=frontend_target, status_code=302)
+        resp.delete_cookie(
+            key=OAUTH_STATE_COOKIE_NAME,
+            httponly=True,
+            secure=cfg.cookie_secure,
+            samesite=cfg.cookie_samesite,
+            path="/",
+        )
+        _set_session_cookie(resp, session_token, cfg)
+        return resp
+
+    @application.get("/auth/me")
+    async def auth_me(
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        return _safe_user_response(user)
+
+    @application.post("/auth/logout")
+    async def auth_logout(request: Request, response: Response) -> Dict[str, bool]:
+        cfg = _get_settings(request)
+        _clear_session_cookie(response, cfg)
+        return {"ok": True}
+
+    @application.post("/auth/demo-login")
+    async def auth_demo_login(request: Request, response: Response) -> Dict[str, Any]:
+        cfg = _get_settings(request)
+        if not cfg.demo_mode:
+            raise HTTPException(status_code=404, detail="Demo login is disabled")
+        store = _get_store(request)
+        user = await store.ensure_demo_user()
+        session_token = create_session_token(user["id"], user["email"], cfg)
+        _set_session_cookie(response, session_token, cfg)
+        return {"ok": True, "user": _safe_user_response(user)}
+
+    # =========================================================================
+    # Push-Driven Gmail Ingestion Webhook (Pub/Sub OIDC)
     # =========================================================================
 
     @application.post("/webhooks/gmail")
@@ -225,11 +439,12 @@ def create_app(
         except OIDCVerificationError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 
-        # Decode base64 Pub/Sub message data
         try:
             raw = payload.message.data
             padded = raw + "=" * (-len(raw) % 4)
-            event_data = json.loads(base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8"))
+            event_data = json.loads(
+                base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8")
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid Pub/Sub data: {exc}") from exc
 
@@ -242,7 +457,6 @@ def create_app(
         if user is None:
             return {"status": "ignored", "reason": "unknown_user", "email": email_address}
 
-        # Direct message IDs shortcut supported when explicitly provided by test/demo payload
         explicit_message_ids: Optional[List[str]] = event_data.get("messageIds")
         if explicit_message_ids is not None:
             inserted = await store.enqueue_batch_and_update_cursor(
@@ -258,7 +472,6 @@ def create_app(
                 "history_id": history_id,
             }
 
-        # Acquire per-user Redis sync lock (TTL 15s) to coalesce Pub/Sub bursts
         lock_acquired = await store.acquire_sync_lock(user["id"], ttl_seconds=15)
         if not lock_acquired:
             return {"status": "coalesced", "reason": "sync_lock_held"}
@@ -317,8 +530,7 @@ def create_app(
             return {"ok": True, "ignored": True}
 
         store = _get_store(request)
-        result = await handle_telegram_callback(payload.callback_query.data, store=store)
-        return result
+        return await handle_telegram_callback(payload.callback_query.data, store=store)
 
     # =========================================================================
     # Watch Renewal Cron (48h window)
@@ -369,24 +581,28 @@ def create_app(
         }
 
     # =========================================================================
-    # Interactive Sandbox Simulator
+    # Authenticated Multi-Tenant Dashboard & Simulator APIs (/api/*)
     # =========================================================================
 
     @application.post("/api/simulate-email")
     async def simulate_email(
         body: SimulateEmailRequest,
         request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
     ) -> Dict[str, Any]:
         cfg = _get_settings(request)
         store = _get_store(request)
         router = _get_router(request)
         notifier = getattr(request.app.state, "telegram_notifier", None)
-        user = await _get_active_user(request)
 
         preset_data = SIMULATOR_PRESETS.get(body.preset or "", {})
         sender = body.sender or preset_data.get("sender") or "sender@example.com"
         subject = body.subject or preset_data.get("subject") or "Simulated Email"
-        body_html = body.body_html if body.body_html is not None else preset_data.get("body_html", "<p>Hello!</p>")
+        body_html = (
+            body.body_html
+            if body.body_html is not None
+            else preset_data.get("body_html", "<p>Hello!</p>")
+        )
         headers = {**preset_data.get("headers", {}), **(body.headers or {})}
         msg_id = body.gmail_message_id or f"sim-{uuid.uuid4().hex[:10]}"
 
@@ -398,7 +614,6 @@ def create_app(
             headers=headers,
         )
 
-        # Real path: enqueue into durable email_jobs table (ON CONFLICT DO NOTHING)
         inserted = await store.enqueue_email_job(
             user_id=user["id"],
             gmail_message_id=msg_id,
@@ -424,7 +639,11 @@ def create_app(
             "deduplicated": not inserted,
             "steps": [
                 {"name": "Ingested", "done": True},
-                {"name": "Deduplicated", "done": True, "note": "Unique job created" if inserted else "Duplicate ignored"},
+                {
+                    "name": "Deduplicated",
+                    "done": True,
+                    "note": "Unique job created" if inserted else "Duplicate ignored",
+                },
                 {
                     "name": "Stage 1 / Stage 2",
                     "done": processed is not None,
@@ -439,19 +658,17 @@ def create_app(
             "result": processed,
         }
 
-    # =========================================================================
-    # Dashboard APIs
-    # =========================================================================
-
     @application.get("/api/overview", response_model=OverviewStats)
-    async def get_overview(request: Request) -> OverviewStats:
+    async def get_overview(
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> OverviewStats:
         store = _get_store(request)
         router = _get_router(request)
-        user = await _get_active_user(request)
 
         processed = await store.list_processed_emails(user["id"], limit=200)
-        pending_jobs = await store.list_jobs(status="pending")
-        dlq_jobs = await store.list_jobs(status="dlq")
+        pending_jobs = await store.list_jobs(status="pending", user_id=user["id"])
+        dlq_jobs = await store.list_jobs(status="dlq", user_id=user["id"])
         providers = await router.get_health()
 
         total = len(processed)
@@ -480,57 +697,68 @@ def create_app(
         request: Request,
         bucket: Optional[str] = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
+        user: Dict[str, Any] = Depends(get_current_user),
     ) -> List[ProcessedEmailOut]:
         store = _get_store(request)
-        user = await _get_active_user(request)
         rows = await store.list_processed_emails(user["id"], bucket=bucket, limit=limit)
         return [ProcessedEmailOut(**r) for r in rows]
 
     @application.post("/api/processed-emails/{processed_id}/rescue")
-    async def rescue_email(processed_id: str, request: Request) -> Dict[str, Any]:
+    async def rescue_email(
+        processed_id: str,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
         store = _get_store(request)
-        row = await store.get_processed_by_id(processed_id)
+        row = await store.get_processed_by_id(processed_id, user_id=user["id"])
         if not row:
             raise HTTPException(status_code=404, detail="Processed email not found")
         sender_email, _ = extract_email_and_domain(row["sender"])
         rule = await store.upsert_sender_rule(
-            user_id=row["user_id"],
+            user_id=user["id"],
             pattern=sender_email,
             pattern_type="email",
             action="vip",
         )
         updated = await store.set_user_override(
-            user_id=row["user_id"],
+            user_id=user["id"],
             gmail_message_id=row["gmail_message_id"],
             override="vip",
         )
         return {"ok": True, "email": updated, "rule": rule}
 
     @application.get("/api/settings/interests")
-    async def get_interests(request: Request) -> Dict[str, str]:
-        user = await _get_active_user(request)
+    async def get_interests(
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, str]:
         return {"interests_prompt": user.get("interests_prompt", "")}
 
     @application.put("/api/settings/interests")
     async def update_interests(
-        body: InterestsUpdateRequest, request: Request
+        body: InterestsUpdateRequest,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
     ) -> Dict[str, str]:
         store = _get_store(request)
-        user = await _get_active_user(request)
         updated = await store.update_user_interests(user["id"], body.interests_prompt)
         return {"interests_prompt": updated["interests_prompt"]}
 
     @application.get("/api/rules", response_model=List[SenderRuleOut])
-    async def get_rules(request: Request) -> List[SenderRuleOut]:
+    async def get_rules(
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> List[SenderRuleOut]:
         store = _get_store(request)
-        user = await _get_active_user(request)
         rules = await store.list_sender_rules(user["id"])
         return [SenderRuleOut(**r) for r in rules]
 
     @application.post("/api/rules", response_model=SenderRuleOut)
-    async def add_rule(body: SenderRuleCreate, request: Request) -> SenderRuleOut:
+    async def add_rule(
+        body: SenderRuleCreate,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> SenderRuleOut:
         store = _get_store(request)
-        user = await _get_active_user(request)
         rule = await store.upsert_sender_rule(
             user_id=user["id"],
             pattern=body.pattern,
@@ -540,21 +768,30 @@ def create_app(
         return SenderRuleOut(**rule)
 
     @application.delete("/api/rules/{rule_id}")
-    async def delete_rule(rule_id: str, request: Request) -> Dict[str, bool]:
+    async def delete_rule(
+        rule_id: str,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, bool]:
         store = _get_store(request)
-        user = await _get_active_user(request)
         deleted = await store.delete_sender_rule(user["id"], rule_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Rule not found")
         return {"deleted": True}
 
     @application.get("/api/router/health", response_model=List[ProviderHealth])
-    async def router_health(request: Request) -> List[ProviderHealth]:
+    async def router_health(
+        request: Request,
+        _user: Dict[str, Any] = Depends(get_current_user),
+    ) -> List[ProviderHealth]:
         router = _get_router(request)
         return await router.get_health()
 
     @application.post("/api/router/reset")
-    async def router_reset(request: Request) -> Dict[str, Any]:
+    async def router_reset(
+        request: Request,
+        _user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
         store = _get_store(request)
         router = _get_router(request)
         await store.reset_all_circuits()

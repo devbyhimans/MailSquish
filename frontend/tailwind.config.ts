@@ -1,6 +1,7 @@
 import type { Config } from "tailwindcss";
 
 const config: Config = {
+  darkMode: "class",
   content: [
     "./app/**/*.{js,ts,jsx,tsx,mdx}",
     "./components/**/*.{js,ts,jsx,tsx,mdx}",
@@ -9,20 +10,35 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        cream: "#FFFDF7",
-        plum: "#1E1B4B",
-        coral: "#FF6B8B",
-        mango: "#FFB84D",
-        mint: "#2EE59D",
-        blueberry: "#6C63FF",
+        canvas: "var(--bg-canvas)",
+        surface: "var(--bg-surface)",
+        elevated: "var(--bg-elevated)",
+        "border-hairline": "var(--border-hairline)",
+        "border-hover": "var(--border-hover)",
+        fg: "var(--text-primary)",
+        "fg-secondary": "var(--text-secondary)",
+        "fg-muted": "var(--text-muted)",
+        "cta-bg": "var(--cta-bg)",
+        "cta-fg": "var(--cta-fg)",
+        "cta-hover": "var(--cta-hover)",
+        accent: "#6366F1",
+        "accent-soft": "#818CF8",
+        rose: {
+          DEFAULT: "#F43F5E",
+        },
+        emerald: {
+          DEFAULT: "#10B981",
+        },
+        amber: {
+          DEFAULT: "#F59E0B",
+        },
       },
       fontFamily: {
-        sans: ["var(--font-nunito)", "system-ui", "sans-serif"],
-        display: ["var(--font-fredoka)", "system-ui", "sans-serif"],
+        sans: ["var(--font-sans)", "system-ui", "sans-serif"],
+        mono: ["var(--font-mono)", "ui-monospace", "SFMono-Regular", "monospace"],
       },
-      borderRadius: {
-        "3xl": "1.75rem",
-        "4xl": "2.25rem",
+      boxShadow: {
+        card: "var(--shadow-card)",
       },
     },
   },

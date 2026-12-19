@@ -1,18 +1,27 @@
 "use client";
 
-import React, { useState } from "react";
-import { motion, AnimatePresence } from "motion/react";
-import { Brain, Plus, Save, Trash2, Undo2 } from "lucide-react";
-import { BouncyCard, JellyButton, SquishBadge } from "../jelly";
+import React, { useEffect, useState } from "react";
+import { Check, Plus, Save, SlidersHorizontal, Trash2 } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+  useToast,
+} from "@/components/ui";
 import type { RuleAction, RulePatternType, SenderRule } from "@/lib/types";
 
-const QUICK_TAGS = [
+const PRESET_TOPICS = [
   "Job Interviews",
   "Bank & OTPs",
-  "Tech Newsletters",
-  "Flight Tickets",
-  "Invoice & Receipts",
-  "Startup Deals",
+  "Flight & Travel",
+  "Engineering Newsletters",
+  "Recruiters",
+  "Invoices & Receipts",
 ];
 
 interface BrainRulesViewProps {
@@ -34,225 +43,320 @@ export function BrainRulesView({
   onAddRule,
   onDeleteRule,
 }: BrainRulesViewProps) {
+  const { push } = useToast();
   const [prompt, setPrompt] = useState(interests);
   const [saving, setSaving] = useState(false);
-  const [savedToast, setSavedToast] = useState(false);
+  const [savedState, setSavedState] = useState(false);
 
   const [pattern, setPattern] = useState("");
   const [patternType, setPatternType] = useState<RulePatternType>("email");
   const [action, setAction] = useState<RuleAction>("vip");
+  const [adding, setAdding] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const [deletedUndo, setDeletedUndo] = useState<SenderRule | null>(null);
+  useEffect(() => {
+    setPrompt(interests);
+  }, [interests]);
 
   const handleSave = async () => {
+    if (!prompt.trim()) return;
     setSaving(true);
     try {
-      await onSaveInterests(prompt);
-      setSavedToast(true);
-      setTimeout(() => setSavedToast(false), 2000);
+      await onSaveInterests(prompt.trim());
+      setSavedState(true);
+      push({
+        tone: "success",
+        title: "Interest profile updated",
+        description: "New triage criteria will apply to incoming Stage 2 emails.",
+      });
+      setTimeout(() => setSavedState(false), 2000);
+    } catch (err) {
+      push({
+        tone: "error",
+        title: "Failed to save profile",
+        description: err instanceof Error ? err.message : "Request failed",
+      });
     } finally {
       setSaving(false);
     }
   };
 
-  const handleAppendTag = (tag: string) => {
-    if (!prompt.toLowerCase().includes(tag.toLowerCase())) {
-      setPrompt((prev) => (prev.trim() ? `${prev.trim()}, ${tag}` : tag));
+  const toggleTopic = (topic: string) => {
+    const lower = prompt.toLowerCase();
+    const target = topic.toLowerCase();
+    if (lower.includes(target)) {
+      const cleaned = prompt
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s.toLowerCase() !== target)
+        .join(", ");
+      setPrompt(cleaned);
+    } else {
+      setPrompt((prev) => (prev.trim() ? `${prev.trim().replace(/\.$/, "")}, ${topic}` : topic));
     }
   };
 
   const handleCreateRule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pattern.trim()) return;
-    await onAddRule({ pattern: pattern.trim(), pattern_type: patternType, action });
-    setPattern("");
+    const trimmed = pattern.trim().toLowerCase();
+    if (!trimmed) return;
+    setAdding(true);
+    try {
+      await onAddRule({
+        pattern: trimmed,
+        pattern_type: patternType,
+        action,
+      });
+      setPattern("");
+      push({
+        tone: "success",
+        title: `Rule added (${action.toUpperCase()})`,
+        description: trimmed,
+      });
+    } catch (err) {
+      push({
+        tone: "error",
+        title: "Failed to add rule",
+        description: err instanceof Error ? err.message : "Request failed",
+      });
+    } finally {
+      setAdding(false);
+    }
   };
 
   const handleRemove = async (rule: SenderRule) => {
-    await onDeleteRule(rule);
-    setDeletedUndo(rule);
-    setTimeout(() => {
-      setDeletedUndo((cur) => (cur?.id === rule.id ? null : cur));
-    }, 5000);
-  };
-
-  const handleUndo = async () => {
-    if (!deletedUndo) return;
-    const r = deletedUndo;
-    setDeletedUndo(null);
-    await onAddRule({
-      pattern: r.pattern,
-      pattern_type: r.pattern_type,
-      action: r.action,
-    });
+    setDeletingId(rule.id);
+    try {
+      await onDeleteRule(rule);
+      push({
+        tone: "info",
+        title: "Rule deleted",
+        description: rule.pattern,
+        actionLabel: "Undo",
+        onAction: async () => {
+          await onAddRule({
+            pattern: rule.pattern,
+            pattern_type: rule.pattern_type,
+            action: rule.action,
+          });
+          push({
+            tone: "success",
+            title: "Rule restored",
+            description: rule.pattern,
+          });
+        },
+      });
+    } catch (err) {
+      push({
+        tone: "error",
+        title: "Failed to delete rule",
+        description: err instanceof Error ? err.message : "Request failed",
+      });
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      {/* Interest Brain */}
-      <BouncyCard className="space-y-4">
-        <div className="flex items-center gap-2.5">
-          <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-blueberry/15 text-blueberry">
-            <Brain className="h-5 w-5" />
-          </span>
+    <div className="space-y-6">
+      {/* Top Section: Interest Brain Card */}
+      <Card>
+        <CardHeader>
           <div>
-            <h2 className="font-display text-xl font-bold text-plum">
-              What I Care About
-            </h2>
-            <p className="text-xs font-semibold text-plum/60">
-              Plain-English guide fed safely into Stage 2 LLM triage.
-            </p>
+            <CardTitle>Interest Brain</CardTitle>
+            <CardDescription>
+              Plain-English triage instructions passed safely into Stage 2 LLM classification.
+            </CardDescription>
           </div>
-        </div>
-
-        <textarea
-          rows={5}
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          className="w-full rounded-2xl border-2 border-plum/12 bg-white p-4 text-sm font-semibold text-plum focus:border-blueberry focus:outline-none"
-        />
-
-        <div className="space-y-2">
-          <span className="text-xs font-extrabold uppercase tracking-wider text-plum/55">
-            Quick-add interest tags
+          <span className="font-mono text-[11px] text-fg-muted tabular-nums">
+            {prompt.length} / 1500
           </span>
-          <div className="flex flex-wrap gap-2">
-            {QUICK_TAGS.map((tag, idx) => (
-              <motion.button
-                key={tag}
-                type="button"
-                whileHover={{ scale: 1.06 }}
-                whileTap={{ scale: 0.92 }}
-                onClick={() => handleAppendTag(tag)}
-                className="cursor-pointer"
-              >
-                <SquishBadge
-                  tone={
-                    idx % 4 === 0
-                      ? "coral"
-                      : idx % 4 === 1
-                        ? "blueberry"
-                        : idx % 4 === 2
-                          ? "mint"
-                          : "mango"
-                  }
-                >
-                  + {tag}
-                </SquishBadge>
-              </motion.button>
-            ))}
+        </CardHeader>
+
+        <CardContent className="space-y-4">
+          <textarea
+            rows={4}
+            maxLength={1500}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="Describe which emails are urgent, interesting, or safe to archive..."
+            className="precision-input w-full rounded-lg px-3.5 py-3 text-sm leading-relaxed"
+          />
+
+          <div className="space-y-2">
+            <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
+              Preset Topics
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {PRESET_TOPICS.map((topic) => {
+                const active = prompt.toLowerCase().includes(topic.toLowerCase());
+                return (
+                  <button
+                    key={topic}
+                    type="button"
+                    onClick={() => toggleTopic(topic)}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                      active
+                        ? "border-[#6366F1]/40 bg-[#6366F1]/12 text-[#4F46E5] dark:text-[#A5B4FC]"
+                        : "border-border-hairline bg-canvas text-fg-secondary hover:border-border-hover hover:text-fg"
+                    }`}
+                  >
+                    {active ? <Check className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+                    {topic}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-3 pt-2">
-          <JellyButton variant="blueberry" onClick={handleSave} disabled={saving}>
-            <Save className="h-4 w-4" />
-            {saving ? "Saving..." : "Save Interest Brain"}
-          </JellyButton>
-          {savedToast ? (
-            <SquishBadge tone="mint">Saved!</SquishBadge>
-          ) : null}
-        </div>
-      </BouncyCard>
+          <div className="flex items-center justify-end gap-3 border-t border-border-hairline pt-4">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={saving}
+              onClick={() => void handleSave()}
+            >
+              {savedState ? (
+                <Check className="h-3.5 w-3.5 text-[#10B981]" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              {savedState ? "Saved" : "Save Profile"}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
 
-      {/* VIP / Mute Rules Manager */}
-      <BouncyCard className="space-y-4">
-        <div>
-          <h2 className="font-display text-xl font-bold text-plum">
-            Stage 1 Sender Rules
-          </h2>
-          <p className="text-xs font-semibold text-plum/60">
-            Cached in Redis — resolved in &lt;5ms with 0 LLM calls.
-          </p>
-        </div>
+      {/* Bottom Section: Stage 1 Sender Rules */}
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>Stage 1 Sender Rules</CardTitle>
+            <CardDescription>
+              Deterministic rules cached in Redis — resolved in &lt;5ms with zero LLM calls.
+            </CardDescription>
+          </div>
+          <Badge variant="neutral" mono>
+            {rules.length} active
+          </Badge>
+        </CardHeader>
 
-        <form onSubmit={handleCreateRule} className="space-y-3">
+        {/* Inline Add Rule Bar */}
+        <form
+          onSubmit={(e) => void handleCreateRule(e)}
+          className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 border-b border-border-hairline bg-canvas/40 px-5 py-3.5"
+        >
+          <div className="inline-flex shrink-0 rounded-lg border border-border-hairline bg-surface p-0.5">
+            {(["email", "domain"] as RulePatternType[]).map((t) => {
+              const active = patternType === t;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setPatternType(t)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors cursor-pointer ${
+                    active
+                      ? "bg-elevated text-fg"
+                      : "text-fg-secondary hover:text-fg"
+                  }`}
+                >
+                  {t}
+                </button>
+              );
+            })}
+          </div>
+
           <input
             type="text"
             value={pattern}
             onChange={(e) => setPattern(e.target.value)}
-            placeholder="sender@domain.com or domain.com"
-            className="w-full rounded-2xl border-2 border-plum/12 bg-white px-4 py-2.5 text-sm font-semibold text-plum focus:border-blueberry focus:outline-none"
+            placeholder={
+              patternType === "email"
+                ? "alerts@company.com"
+                : "newsletter.example.com"
+            }
+            className="precision-input h-9 flex-1 rounded-lg px-3 font-mono text-xs"
           />
-          <div className="flex flex-wrap gap-2">
-            <select
-              value={patternType}
-              onChange={(e) => setPatternType(e.target.value as RulePatternType)}
-              className="rounded-2xl border-2 border-plum/12 bg-white px-3 py-2 text-xs font-extrabold text-plum"
-            >
-              <option value="email">Exact Email</option>
-              <option value="domain">Domain</option>
-            </select>
-            <select
-              value={action}
-              onChange={(e) => setAction(e.target.value as RuleAction)}
-              className="rounded-2xl border-2 border-plum/12 bg-white px-3 py-2 text-xs font-extrabold text-plum"
-            >
-              <option value="vip">Always VIP</option>
-              <option value="mute">Mute / AI/Filtered</option>
-            </select>
-            <JellyButton type="submit" variant="mint" size="sm">
-              <Plus className="h-4 w-4" />
-              Add Rule
-            </JellyButton>
-          </div>
+
+          <select
+            value={action}
+            onChange={(e) => setAction(e.target.value as RuleAction)}
+            aria-label="Rule action"
+            className="precision-input h-9 rounded-lg px-3 text-xs font-medium cursor-pointer"
+          >
+            <option value="vip">VIP (Always Inbox)</option>
+            <option value="mute">Mute (AI/Filtered)</option>
+          </select>
+
+          <Button type="submit" variant="primary" size="md" loading={adding}>
+            <Plus className="h-3.5 w-3.5" />
+            Add Rule
+          </Button>
         </form>
 
-        <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-          <AnimatePresence>
-            {rules.map((r) => (
-              <motion.div
-                key={r.id}
-                layout
-                initial={{ opacity: 0, x: -12 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 24, scale: 0.92 }}
-                className="rounded-2xl border-2 border-plum/8 bg-white/90 px-3.5 py-2.5 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0 flex items-center gap-2">
-                  <SquishBadge tone={r.action === "vip" ? "coral" : "mint"}>
-                    {r.action.toUpperCase()}
-                  </SquishBadge>
-                  <span className="text-sm font-bold text-plum truncate">
-                    {r.pattern}
-                  </span>
-                  <span className="text-[11px] font-semibold text-plum/50">
-                    ({r.pattern_type})
-                  </span>
-                </div>
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.85 }}
-                  onClick={() => handleRemove(r)}
-                  className="rounded-xl p-1.5 text-plum/50 hover:bg-[#FFE8EE] hover:text-[#A81D40] cursor-pointer"
-                  aria-label={`Delete rule ${r.pattern}`}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </motion.button>
-              </motion.div>
-            ))}
-          </AnimatePresence>
-        </div>
-
-        <AnimatePresence>
-          {deletedUndo ? (
-            <motion.div
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 12 }}
-              className="rounded-2xl bg-plum text-white px-4 py-2.5 flex items-center justify-between gap-2"
-            >
-              <span className="text-xs font-bold">
-                Deleted rule &ldquo;{deletedUndo.pattern}&rdquo;
-              </span>
-              <JellyButton variant="mango" size="sm" onClick={handleUndo}>
-                <Undo2 className="h-3.5 w-3.5" />
-                Undo
-              </JellyButton>
-            </motion.div>
-          ) : null}
-        </AnimatePresence>
-      </BouncyCard>
+        {/* Rules Table */}
+        {rules.length === 0 ? (
+          <div className="p-5">
+            <EmptyState
+              icon={<SlidersHorizontal className="h-5 w-5" />}
+              title="No sender rules configured"
+              description="Add an exact email or domain rule above to bypass LLM classification deterministically."
+            />
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[600px] text-left border-collapse">
+              <thead>
+                <tr className="border-b border-border-hairline bg-canvas/50 text-[11px] font-medium uppercase tracking-wider text-fg-muted">
+                  <th className="px-5 py-2.5">Match Value</th>
+                  <th className="px-4 py-2.5">Type</th>
+                  <th className="px-4 py-2.5">Action</th>
+                  <th className="px-4 py-2.5">Source</th>
+                  <th className="px-5 py-2.5 text-right">Remove</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-hairline text-xs">
+                {rules.map((rule) => (
+                  <tr
+                    key={rule.id}
+                    className="transition-colors hover:bg-elevated/50"
+                  >
+                    <td className="px-5 py-3 font-mono text-fg">
+                      {rule.pattern}
+                    </td>
+                    <td className="px-4 py-3">
+                      <Badge variant="neutral" mono>
+                        {rule.pattern_type}
+                      </Badge>
+                    </td>
+                    <td className="px-4 py-3">
+                      <Badge
+                        variant={rule.action === "vip" ? "healthy" : "neutral"}
+                        dot
+                      >
+                        {rule.action === "vip" ? "VIP" : "Mute"}
+                      </Badge>
+                    </td>
+                    <td className="px-4 py-3 text-fg-muted">Manual / Rule</td>
+                    <td className="px-5 py-3 text-right">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        loading={deletingId === rule.id}
+                        aria-label={`Delete rule ${rule.pattern}`}
+                        onClick={() => void handleRemove(rule)}
+                        className="text-fg-muted hover:text-[#F43F5E]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

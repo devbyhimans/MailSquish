@@ -1,293 +1,341 @@
 "use client";
 
-import React from "react";
-import { motion } from "motion/react";
+import React, { useState } from "react";
 import {
   Activity,
-  CheckCircle2,
-  Filter,
+  ChevronRight,
   Inbox,
   RefreshCw,
-  ShieldAlert,
-  Sparkles,
+  RotateCcw,
+  ShieldCheck,
+  Terminal,
   Zap,
 } from "lucide-react";
-import { BouncyCard, JellyButton, SquishBadge } from "../jelly";
-import type { Bucket, CircuitState, OverviewStats } from "@/lib/types";
-
-const BUCKET_META: Record<
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  CardTitle,
+  CardDescription,
+  EmptyState,
+  Skeleton,
+  type BadgeVariant,
+} from "@/components/ui";
+import type {
   Bucket,
-  { label: string; tone: "coral" | "blueberry" | "mint" | "mango" }
-> = {
-  urgent: { label: "URGENT", tone: "coral" },
-  interesting: { label: "INTERESTING", tone: "blueberry" },
-  useless: { label: "AI/FILTERED", tone: "mint" },
-  uncertain: { label: "UNCERTAIN", tone: "mango" },
+  CircuitState,
+  OverviewStats,
+  ProcessedEmail,
+} from "@/lib/types";
+
+const BUCKET_META: Record<Bucket, { label: string; variant: BadgeVariant }> = {
+  urgent: { label: "Urgent", variant: "urgent" },
+  interesting: { label: "Interesting", variant: "interesting" },
+  useless: { label: "Filtered", variant: "neutral" },
+  uncertain: { label: "Uncertain", variant: "uncertain" },
 };
 
-const CIRCUIT_TONE: Record<CircuitState, "mint" | "coral" | "mango"> = {
-  CLOSED: "mint",
-  OPEN: "coral",
-  HALF_OPEN: "mango",
+const CIRCUIT_VARIANT: Record<CircuitState, BadgeVariant> = {
+  CLOSED: "healthy",
+  OPEN: "urgent",
+  HALF_OPEN: "uncertain",
 };
+
+function formatSenderName(sender: string): string {
+  const idx = sender.indexOf("<");
+  if (idx > 0) return sender.slice(0, idx).trim();
+  return sender;
+}
 
 interface OverviewViewProps {
   stats: OverviewStats;
-  onRefresh: () => void;
-  onResetRouter: () => void;
+  loading?: boolean;
+  onRefresh: () => Promise<void> | void;
+  onResetRouter: () => Promise<void>;
   onOpenSimulator: () => void;
+  onInspectEmail: (email: ProcessedEmail) => void;
 }
 
 export function OverviewView({
   stats,
+  loading = false,
   onRefresh,
   onResetRouter,
   onOpenSimulator,
+  onInspectEmail,
 }: OverviewViewProps) {
+  const [resetting, setResetting] = useState(false);
+
+  const handleReset = async () => {
+    setResetting(true);
+    try {
+      await onResetRouter();
+    } finally {
+      setResetting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      {/* Top Bento KPI Row */}
+      {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <BouncyCard delay={0.02} className="bg-gradient-to-br from-white to-[#F2F1FF]">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-extrabold uppercase tracking-wider text-plum/60">
-              Stage 1 Hit Rate
-            </span>
-            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-mint/25 text-[#0A6E47]">
-              <Zap className="h-5 w-5" />
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Emails Processed</span>
+            <Inbox className="h-3.5 w-3.5 text-fg-muted" />
+          </div>
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-20" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {stats.total_processed}
+            </div>
+          )}
+          <div className="mt-2 flex items-center gap-2 text-xs text-fg-muted tabular-nums">
+            <span>{stats.pending_jobs} pending</span>
+            <span>·</span>
+            <span
+              className={stats.dlq_jobs > 0 ? "text-[#F43F5E] font-medium" : ""}
+            >
+              {stats.dlq_jobs} DLQ
             </span>
           </div>
-          <div className="mt-3 font-display text-4xl font-bold text-plum">
-            {stats.stage1_hit_rate}%
-          </div>
-          <p className="mt-1 text-xs font-semibold text-plum/65">
-            {stats.stage1_count} deterministic / {stats.stage2_count} LLM calls
-          </p>
-        </BouncyCard>
+        </Card>
 
-        <BouncyCard delay={0.06} className="bg-gradient-to-br from-white to-[#FFF0F4]">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-extrabold uppercase tracking-wider text-plum/60">
-              Emails Rescued
-            </span>
-            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-coral/20 text-[#A81D40]">
-              <Sparkles className="h-5 w-5" />
-            </span>
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Stage 1 Hit Rate</span>
+            <Zap className="h-3.5 w-3.5 text-[#10B981]" />
           </div>
-          <div className="mt-3 font-display text-4xl font-bold text-plum">
-            {stats.rescued_count}
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-24" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {stats.stage1_hit_rate}%
+            </div>
+          )}
+          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-elevated">
+            <div
+              className="h-full rounded-full bg-[#10B981] transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(0, stats.stage1_hit_rate))}%` }}
+            />
           </div>
-          <p className="mt-1 text-xs font-semibold text-plum/65">
-            Urgent &amp; interesting kept in INBOX
-          </p>
-        </BouncyCard>
+        </Card>
 
-        <BouncyCard delay={0.1} className="bg-gradient-to-br from-white to-[#E9FDF4]">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-extrabold uppercase tracking-wider text-plum/60">
-              Safely Filtered
-            </span>
-            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-mint/25 text-[#0A6E47]">
-              <Filter className="h-5 w-5" />
-            </span>
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Noise Filtered</span>
+            <ShieldCheck className="h-3.5 w-3.5 text-fg-muted" />
           </div>
-          <div className="mt-3 font-display text-4xl font-bold text-plum">
-            {stats.filtered_count}
-          </div>
-          <p className="mt-1 text-xs font-semibold text-plum/65">
-            Labeled AI/Filtered (never deleted)
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-16" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {stats.filtered_count}
+            </div>
+          )}
+          <p className="mt-2 text-xs text-fg-muted">
+            Labeled <span className="font-mono">AI/Filtered</span> · never deleted
           </p>
-        </BouncyCard>
+        </Card>
 
-        <BouncyCard delay={0.14} className="bg-gradient-to-br from-white to-[#FFF7E8]">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-extrabold uppercase tracking-wider text-plum/60">
-              Queue Health
-            </span>
-            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-mango/30 text-[#8F5200]">
-              <Inbox className="h-5 w-5" />
-            </span>
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Important Rescued</span>
+            <Activity className="h-3.5 w-3.5 text-[#818CF8]" />
           </div>
-          <div className="mt-3 font-display text-4xl font-bold text-plum">
-            {stats.pending_jobs}
-          </div>
-          <p className="mt-1 text-xs font-semibold text-plum/65">
-            Pending jobs · {stats.dlq_jobs} in DLQ
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-16" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {stats.rescued_count}
+            </div>
+          )}
+          <p className="mt-2 text-xs text-fg-muted tabular-nums">
+            {stats.stage2_count} LLM · {stats.uncertain_count} uncertain
           </p>
-        </BouncyCard>
+        </Card>
       </div>
 
-      {/* Stage 1 vs Stage 2 Progress Bar + LLM Router Health */}
-      <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
-        <BouncyCard delay={0.16} className="lg:col-span-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Activity className="h-5 w-5 text-blueberry" />
-              <h2 className="font-display text-xl font-bold text-plum">
-                LLM Router Circuit Breakers
-              </h2>
-            </div>
-            <div className="flex items-center gap-2">
-              <JellyButton variant="cream" size="sm" onClick={onRefresh}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                Refresh
-              </JellyButton>
-              <JellyButton variant="mango" size="sm" onClick={onResetRouter}>
-                Reset Circuits
-              </JellyButton>
-            </div>
+      {/* LLM Router & Circuit Breaker Telemetry Strip */}
+      <Card>
+        <CardHeader className="flex-wrap">
+          <div>
+            <CardTitle>LLM Router &amp; Circuit Breakers</CardTitle>
+            <CardDescription>
+              Failover sequence: Groq → Gemini → Cloudflare Workers AI
+            </CardDescription>
           </div>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={() => void onRefresh()}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={resetting}
+              onClick={() => void handleReset()}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Circuits
+            </Button>
+          </div>
+        </CardHeader>
 
-          <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
-            {stats.providers.map((p) => (
+        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-border-hairline">
+          {stats.providers.map((p) => (
+            <div
+              key={p.provider}
+              className="flex flex-col justify-between gap-3 px-5 py-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium capitalize text-fg">
+                  {p.provider === "cloudflare" ? "Cloudflare AI" : p.provider}
+                </span>
+                <Badge
+                  variant={CIRCUIT_VARIANT[p.state]}
+                  dot
+                  pulse={p.state === "CLOSED"}
+                  mono
+                >
+                  {p.state}
+                </Badge>
+              </div>
               <div
-                key={p.provider}
-                className="rounded-2xl border-2 border-plum/10 bg-white/80 p-3.5 flex flex-col justify-between gap-2"
+                className="truncate font-mono text-xs text-fg-secondary"
+                title={p.model}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-display text-base font-bold capitalize text-plum">
-                    {p.provider}
-                  </span>
-                  <SquishBadge tone={CIRCUIT_TONE[p.state]} pulse>
-                    {p.state}
-                  </SquishBadge>
-                </div>
-                <div className="text-[11px] font-bold text-plum/60 truncate" title={p.model}>
-                  {p.model}
-                </div>
-                <div className="flex items-center justify-between text-[11px] font-semibold text-plum/55">
-                  <span>Failures: {p.consecutive_failures}</span>
-                  <span>{p.configured ? "Key Set" : "Demo Mode"}</span>
-                </div>
+                {p.model}
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-fg-muted tabular-nums">
+                <span>Failures: {p.consecutive_failures}</span>
+                <span>{p.configured ? "Configured" : "Standby"}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      {/* Recent Triage Stream */}
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>Recent Triage Stream</CardTitle>
+            <CardDescription>
+              Select any message to inspect reasoning, sanitized preview, and actions.
+            </CardDescription>
+          </div>
+          <Badge variant="neutral" mono>
+            {stats.recent_emails.length} rows
+          </Badge>
+        </CardHeader>
+
+        {loading ? (
+          <div className="divide-y divide-border-hairline">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex items-center gap-4 px-5 py-3.5">
+                <Skeleton className="h-4 w-32" />
+                <Skeleton className="h-4 flex-1" />
+                <Skeleton className="h-5 w-16" />
+                <Skeleton className="h-4 w-12" />
               </div>
             ))}
           </div>
-        </BouncyCard>
-
-        <BouncyCard delay={0.2} className="lg:col-span-2 flex flex-col justify-between">
-          <div>
-            <h2 className="font-display text-xl font-bold text-plum">
-              Pipeline Efficiency
-            </h2>
-            <p className="mt-1 text-xs font-semibold text-plum/65">
-              Zero-cost deterministic Stage 1 rules protect your free-tier LLM quota.
-            </p>
-
-            <div className="mt-4 space-y-3">
-              <div>
-                <div className="flex justify-between text-xs font-extrabold mb-1">
-                  <span>Stage 1 (0 LLM Calls)</span>
-                  <span>{stats.stage1_count}</span>
-                </div>
-                <div className="h-3.5 rounded-full bg-plum/10 overflow-hidden">
-                  <motion.div
-                    initial={{ width: 0 }}
-                    animate={{ width: `${stats.stage1_hit_rate}%` }}
-                    transition={{ type: "spring", stiffness: 200, damping: 24 }}
-                    className="h-full rounded-full bg-gradient-to-r from-[#2EE59D] to-[#1AD188]"
-                  />
-                </div>
-              </div>
-              <div>
-                <div className="flex justify-between text-xs font-extrabold mb-1">
-                  <span>Stage 2 (Prompt-Safe LLM)</span>
-                  <span>{stats.stage2_count}</span>
-                </div>
-                <div className="h-3.5 rounded-full bg-plum/10 overflow-hidden">
-                  <motion.div
-                    initial={{ width: 0 }}
-                    animate={{
-                      width: `${
-                        stats.total_processed > 0
-                          ? Math.round((stats.stage2_count / stats.total_processed) * 100)
-                          : 0
-                      }%`,
-                    }}
-                    transition={{ type: "spring", stiffness: 200, damping: 24 }}
-                    className="h-full rounded-full bg-gradient-to-r from-[#8A83FF] to-[#6C63FF]"
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-5">
-            <JellyButton variant="coral" size="md" className="w-full" onClick={onOpenSimulator}>
-              <Sparkles className="h-4 w-4" />
-              Try Email Simulator
-            </JellyButton>
-          </div>
-        </BouncyCard>
-      </div>
-
-      {/* Recent Processed Emails Feed */}
-      <BouncyCard delay={0.24}>
-        <div className="flex items-center justify-between gap-3 mb-4">
-          <h2 className="font-display text-xl font-bold text-plum">
-            Recent Triage Feed
-          </h2>
-          <SquishBadge tone="plum">
-            {stats.recent_emails.length} processed
-          </SquishBadge>
-        </div>
-
-        {stats.recent_emails.length === 0 ? (
-          <div className="rounded-2xl border-2 border-dashed border-plum/15 bg-white/50 p-8 text-center">
-            <ShieldAlert className="h-8 w-8 mx-auto text-blueberry/70 mb-2" />
-            <p className="font-display text-lg font-bold text-plum">
-              Your inbox queue is squeaky clean!
-            </p>
-            <p className="text-sm text-plum/65 mt-1">
-              Open the Interactive Email Simulator and squish a preset email through the real pipeline.
-            </p>
+        ) : stats.recent_emails.length === 0 ? (
+          <div className="p-5">
+            <EmptyState
+              icon={<Terminal className="h-5 w-5" />}
+              title="No triaged messages yet"
+              description="Run a preset or custom email through the Pipeline Simulator to verify Stage 1 filtering, sanitization, and LLM classification."
+              actionLabel="Open Simulator"
+              onAction={onOpenSimulator}
+            />
           </div>
         ) : (
-          <div className="space-y-3">
-            {stats.recent_emails.map((email) => {
-              const meta = BUCKET_META[email.bucket];
-              return (
-                <motion.div
-                  key={email.id}
-                  layout
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  className="rounded-2xl border-2 border-plum/8 bg-white/90 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <SquishBadge tone={meta.tone}>{meta.label}</SquishBadge>
-                      <SquishBadge tone="plum">
-                        {email.stage_resolved.toUpperCase()}
-                      </SquishBadge>
-                      <span className="text-xs font-bold text-plum/55">
-                        {Math.round(email.confidence * 100)}% conf · {email.latency_ms}ms
-                      </span>
-                      {email.llm_provider ? (
-                        <span className="text-xs font-bold text-blueberry">
-                          via {email.llm_provider}
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] text-left border-collapse">
+              <thead>
+                <tr className="border-b border-border-hairline bg-canvas/50 text-[11px] font-medium uppercase tracking-wider text-fg-muted">
+                  <th className="px-5 py-2.5">Sender</th>
+                  <th className="px-4 py-2.5">Subject &amp; Summary</th>
+                  <th className="px-4 py-2.5">Stage</th>
+                  <th className="px-4 py-2.5">Bucket</th>
+                  <th className="px-4 py-2.5">Confidence</th>
+                  <th className="px-5 py-2.5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-hairline text-xs">
+                {stats.recent_emails.map((email) => {
+                  const meta = BUCKET_META[email.bucket];
+                  const pct = Math.round(email.confidence * 100);
+                  const isArchived =
+                    email.gmail_action.includes("archived") ||
+                    email.gmail_action.includes("filtered");
+                  return (
+                    <tr
+                      key={email.id}
+                      tabIndex={0}
+                      onClick={() => onInspectEmail(email)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onInspectEmail(email);
+                        }
+                      }}
+                      className="group cursor-pointer transition-colors hover:bg-elevated/70 focus:bg-elevated/70 focus:outline-none"
+                    >
+                      <td className="px-5 py-3 max-w-[180px]">
+                        <div className="truncate font-medium text-fg">
+                          {formatSenderName(email.sender)}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 max-w-[320px]">
+                        <div className="truncate font-medium text-fg">
+                          {email.subject}
+                        </div>
+                        <div className="mt-0.5 truncate text-fg-muted">
+                          {email.summary}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap font-mono text-[11px] text-fg-secondary tabular-nums">
+                        {email.stage_resolved === "stage1"
+                          ? `S1 · ${email.latency_ms}ms`
+                          : `S2 · ${email.llm_provider ?? "llm"}`}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <Badge variant={meta.variant} dot>
+                          {meta.label}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          <div className="h-1 w-12 overflow-hidden rounded-full bg-elevated">
+                            <div
+                              className="h-full rounded-full bg-fg-secondary"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="font-mono text-[11px] text-fg-secondary tabular-nums">
+                            {pct}%
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-5 py-3 text-right whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1.5 text-fg-secondary">
+                          <span>{isArchived ? "Archived" : "Inbox"}</span>
+                          <ChevronRight className="h-3.5 w-3.5 text-fg-muted transition-transform group-hover:translate-x-0.5" />
                         </span>
-                      ) : null}
-                    </div>
-                    <h3 className="mt-1.5 font-display text-base font-bold text-plum truncate">
-                      {email.subject}
-                    </h3>
-                    <p className="text-xs font-bold text-plum/55 truncate">
-                      {email.sender}
-                    </p>
-                    <p className="mt-1 text-sm text-plum/80">{email.summary}</p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-cream px-3 py-1 text-xs font-bold text-plum/70 border border-plum/10">
-                      <CheckCircle2 className="h-3.5 w-3.5 text-[#10A86B]" />
-                      {email.gmail_action}
-                    </span>
-                  </div>
-                </motion.div>
-              );
-            })}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
-      </BouncyCard>
+      </Card>
     </div>
   );
 }

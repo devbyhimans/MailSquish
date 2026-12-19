@@ -1,8 +1,8 @@
 import { defineConfig } from "@neon/config/v1";
 
 export default defineConfig({
-  // Declare your Neon services here
-  auth: true,
+  // Neon Postgres configuration (auth handled via FastAPI Google OAuth cookies)
+  auth: false,
   // Branch policy: per-branch tuning
   branch: (branch) => {
     if (branch.isDefault) {

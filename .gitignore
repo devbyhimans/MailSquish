@@ -1,14 +1,14 @@
 # Environment & secrets (keep .env.example tracked!)
 .env
-.env.local
-.env.*.local
-frontend/.env.local
-backend/.env
-backend/.env.local
+.env.*
+!.env.example
+frontend/.env*
+backend/.env*
 
-# Neon CLI local link metadata
+# Neon & Vercel local link metadata
 .neon
 .neon/
+.vercel/
 
 # Python
 .venv/

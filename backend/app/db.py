@@ -464,12 +464,15 @@ class InMemoryDemoStore:
             j = self.email_jobs.get(job_id)
             return dict(j) if j else None
 
-    async def list_jobs(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def list_jobs(
+        self, status: Optional[str] = None, user_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         async with self._lock:
             jobs = [
                 dict(j)
                 for j in self.email_jobs.values()
-                if status is None or j["status"] == status
+                if (status is None or j["status"] == status)
+                and (user_id is None or j["user_id"] == user_id)
             ]
         return jobs
 
@@ -514,10 +517,16 @@ class InMemoryDemoStore:
                     return dict(r)
         return None
 
-    async def get_processed_by_id(self, processed_id: str) -> Optional[Dict[str, Any]]:
+    async def get_processed_by_id(
+        self, processed_id: str, user_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         async with self._lock:
             r = self.processed_emails.get(processed_id)
-            return dict(r) if r else None
+            if not r:
+                return None
+            if user_id is not None and r["user_id"] != user_id:
+                return None
+            return dict(r)
 
     async def list_processed_emails(
         self, user_id: str, bucket: Optional[str] = None, limit: int = 100
@@ -1070,11 +1079,25 @@ class PostgresRedisStore:
             row = await conn.fetchrow("SELECT * FROM email_jobs WHERE id = $1::uuid", job_id)
         return self._row_to_dict(row)
 
-    async def list_jobs(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def list_jobs(
+        self, status: Optional[str] = None, user_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         async with self.pool.acquire() as conn:
-            if status:
+            if status and user_id:
                 rows = await conn.fetch(
-                    "SELECT * FROM email_jobs WHERE status = $1 ORDER BY created_at DESC", status
+                    "SELECT * FROM email_jobs WHERE status = $1 AND user_id = $2::uuid ORDER BY created_at DESC",
+                    status,
+                    user_id,
+                )
+            elif status:
+                rows = await conn.fetch(
+                    "SELECT * FROM email_jobs WHERE status = $1 ORDER BY created_at DESC",
+                    status,
+                )
+            elif user_id:
+                rows = await conn.fetch(
+                    "SELECT * FROM email_jobs WHERE user_id = $1::uuid ORDER BY created_at DESC",
+                    user_id,
                 )
             else:
                 rows = await conn.fetch("SELECT * FROM email_jobs ORDER BY created_at DESC")
@@ -1138,11 +1161,20 @@ class PostgresRedisStore:
                 )
         return self._row_to_dict(row)
 
-    async def get_processed_by_id(self, processed_id: str) -> Optional[Dict[str, Any]]:
+    async def get_processed_by_id(
+        self, processed_id: str, user_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM processed_emails WHERE id = $1::uuid", processed_id
-            )
+            if user_id is not None:
+                row = await conn.fetchrow(
+                    "SELECT * FROM processed_emails WHERE id = $1::uuid AND user_id = $2::uuid",
+                    processed_id,
+                    user_id,
+                )
+            else:
+                row = await conn.fetchrow(
+                    "SELECT * FROM processed_emails WHERE id = $1::uuid", processed_id
+                )
         return self._row_to_dict(row)
 
     async def list_processed_emails(

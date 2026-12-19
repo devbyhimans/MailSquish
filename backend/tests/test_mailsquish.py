@@ -558,65 +558,212 @@ async def test_10_watch_renewal_and_safety_guards(
 
 
 # =============================================================================
-# Test 11 — Unified Neon Auth JWT Enforcement & auth_user_id Linking
+# Test 11 — Unauthenticated /api/* Requests Rejected (401)
 # =============================================================================
 @pytest.mark.asyncio
-async def test_11_neon_auth_jwt_enforcement(
-    test_settings: Settings, store: InMemoryDemoStore, monkeypatch
+async def test_11_unauthenticated_api_rejected(
+    test_settings: Settings, store: InMemoryDemoStore
 ):
-    """Production mode rejects unauthenticated /api/* requests with 401; valid JWT links users.auth_user_id."""
-    import jwt
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from types import SimpleNamespace
-    import app.security as security_mod
-
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_key = private_key.public_key()
-
-    token = jwt.encode(
-        {
-            "sub": "neon-user-uuid-123",
-            "email": "linked@example.com",
-            "name": "Linked User",
-            "iss": "https://auth.example.neon.tech/neondb/auth",
-        },
-        private_key,
-        algorithm="RS256",
-    )
-
-    class FakeJWKClient:
-        def get_signing_key_from_jwt(self, _tok):
-            return SimpleNamespace(key=public_key)
-
-    monkeypatch.setattr(security_mod, "_get_jwks_client", lambda _url: FakeJWKClient())
-
+    """Unauthenticated calls to /api/overview, /api/rules, and /api/simulate-email return 401."""
     prod_settings = test_settings.model_copy(
         update={
             "demo_mode": False,
-            "neon_auth_base_url": "https://auth.example.neon.tech/neondb/auth",
-            "neon_auth_jwks_url": "https://auth.example.neon.tech/neondb/auth/.well-known/jwks.json",
+            "session_secret": "test-super-secret-session-signing-key-32bytes!",
         }
     )
     app = create_app(settings_override=prod_settings, store_override=store)
     app.state.llm_router = LLMRouter(settings=prod_settings, store=store)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Unauthenticated request -> 401
-        r_unauth = await client.get("/api/overview")
-        assert r_unauth.status_code == 401
+        assert (await client.get("/api/overview")).status_code == 401
+        assert (await client.get("/api/rules")).status_code == 401
+        assert (
+            await client.post("/api/simulate-email", json={"preset": "saas_newsletter"})
+        ).status_code == 401
+        assert (await client.get("/api/router/health")).status_code == 401
+        assert (await client.post("/api/router/reset")).status_code == 401
+        assert (await client.get("/auth/me")).status_code == 401
+        # demo-login must return 404 when DEMO_MODE=false
+        assert (await client.post("/auth/demo-login")).status_code == 404
 
-        # Invalid token -> 401
-        r_bad = await client.get(
-            "/api/overview", headers={"Authorization": "Bearer not.a.jwt"}
+
+# =============================================================================
+# Test 12 — Strict Multi-Tenant Data Isolation
+# =============================================================================
+@pytest.mark.asyncio
+async def test_12_multi_tenant_isolation(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """User A and User B session cookies cannot view, delete, or rescue each other's emails or rules."""
+    from app.security import SESSION_COOKIE_NAME, create_session_token
+
+    cfg = test_settings.model_copy(
+        update={
+            "demo_mode": False,
+            "session_secret": "multi-tenant-test-secret-key-minimum-32-chars!",
+        }
+    )
+    user_a = await store.create_user(email="alice-mt@example.com")
+    user_b = await store.create_user(email="bob-mt@example.com")
+
+    rule_a = await store.upsert_sender_rule(user_a["id"], "vip-a@company.io", "email", "vip")
+    email_a = await store.save_processed_email(
+        {
+            "user_id": user_a["id"],
+            "gmail_message_id": "mt-msg-a",
+            "sender": "promo@alice-only.example",
+            "subject": "Alice Private Email",
+            "stage_resolved": "stage1",
+            "bucket": "useless",
+            "confidence": 0.99,
+            "summary": "Private to Alice",
+            "reason": "Muted",
+        }
+    )
+    await store.enqueue_email_job(user_a["id"], "mt-pending-a")
+
+    tok_a = create_session_token(user_a["id"], user_a["email"], cfg)
+    tok_b = create_session_token(user_b["id"], user_b["email"], cfg)
+
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # User B sees 0 of Alice's emails, rules, or pending jobs
+        ov_b = await client.get("/api/overview", cookies={SESSION_COOKIE_NAME: tok_b})
+        assert ov_b.status_code == 200
+        assert ov_b.json()["total_processed"] == 0
+        assert ov_b.json()["pending_jobs"] == 0
+
+        rules_b = await client.get("/api/rules", cookies={SESSION_COOKIE_NAME: tok_b})
+        assert rules_b.status_code == 200
+        assert rules_b.json() == []
+
+        # User B CANNOT delete Alice's rule or rescue Alice's email
+        del_b = await client.delete(
+            f"/api/rules/{rule_a['id']}", cookies={SESSION_COOKIE_NAME: tok_b}
         )
-        assert r_bad.status_code == 401
+        assert del_b.status_code == 404
 
-        # Valid signed JWT -> 200 and links users.auth_user_id
-        r_ok = await client.get(
-            "/api/overview", headers={"Authorization": f"Bearer {token}"}
+        rescue_b = await client.post(
+            f"/api/processed-emails/{email_a['id']}/rescue",
+            cookies={SESSION_COOKIE_NAME: tok_b},
         )
-        assert r_ok.status_code == 200
+        assert rescue_b.status_code == 404
 
-    linked_user = await store.get_user_by_email("linked@example.com")
-    assert linked_user is not None
-    assert linked_user["auth_user_id"] == "neon-user-uuid-123"
+        # User A still sees her own email, pending job, and rule
+        ov_a = await client.get("/api/overview", cookies={SESSION_COOKIE_NAME: tok_a})
+        assert ov_a.status_code == 200
+        assert ov_a.json()["total_processed"] == 1
+        assert ov_a.json()["pending_jobs"] == 1
+        assert ov_a.json()["recent_emails"][0]["subject"] == "Alice Private Email"
+
+
+# =============================================================================
+# Test 13 — OAuth State CSRF Protection & HttpOnly Cookie Flags
+# =============================================================================
+@pytest.mark.asyncio
+async def test_13_oauth_state_csrf_and_cookie_flags(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Missing/mismatched state returns 400; valid callback sets HttpOnly cookie and clears oauth_state."""
+    from urllib.parse import parse_qs, urlparse
+    from app.security import OAUTH_STATE_COOKIE_NAME, SESSION_COOKIE_NAME
+
+    cfg = test_settings.model_copy(
+        update={
+            "demo_mode": False,
+            "session_secret": "oauth-csrf-test-secret-key-minimum-32-chars!!",
+            "frontend_url": "https://app.mailsquish.test",
+            "google_client_id": "test-client-id.apps.googleusercontent.com",
+            "google_client_secret": "test-client-secret",
+            "google_redirect_uri": "https://api.mailsquish.test/auth/google/callback",
+            "google_pubsub_topic": "",
+            "cookie_secure": True,
+            "cookie_samesite": "lax",
+        }
+    )
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://api.mailsquish.test") as client:
+        # Step 1: /auth/google sets oauth_state cookie and redirects to Google with gmail.modify
+        init_resp = await client.get("/auth/google", follow_redirects=False)
+        assert init_resp.status_code == 302
+        location = init_resp.headers["location"]
+        qs = parse_qs(urlparse(location).query)
+        state = qs["state"][0]
+        assert "https://www.googleapis.com/auth/gmail.modify" in qs["scope"][0]
+        assert init_resp.cookies.get(OAUTH_STATE_COOKIE_NAME) == state
+        init_set_cookie = init_resp.headers.get("set-cookie", "").lower()
+        assert "httponly" in init_set_cookie
+
+        # Step 2: missing or mismatched state -> 400
+        bad1 = await client.get("/auth/google/callback?code=abc&state=wrong-state")
+        assert bad1.status_code == 400
+        bad2 = await client.get("/auth/google/callback?code=abc")
+        assert bad2.status_code == 400
+
+        # Step 3: valid callback exchanges code, encrypts tokens, sets HttpOnly session cookie, clears oauth_state
+        with respx.mock() as mock:
+            mock.post("https://oauth2.googleapis.com/token").mock(
+                return_value=httpx.Response(
+                    200, json={"access_token": "tok-123", "refresh_token": "ref-456"}
+                )
+            )
+            mock.get("https://www.googleapis.com/oauth2/v3/userinfo").mock(
+                return_value=httpx.Response(
+                    200, json={"email": "oauth-user@example.com", "name": "OAuth User"}
+                )
+            )
+            mock.get("https://gmail.googleapis.com/gmail/v1/users/me/labels").mock(
+                return_value=httpx.Response(200, json={"labels": [{"id": "L1", "name": "AI/Filtered"}]})
+            )
+            cb_resp = await client.get(
+                f"/auth/google/callback?code=valid-code&state={state}",
+                cookies={OAUTH_STATE_COOKIE_NAME: state},
+                follow_redirects=False,
+            )
+
+    assert cb_resp.status_code == 302
+    assert cb_resp.headers["location"] == "https://app.mailsquish.test/"
+    set_cookies = cb_resp.headers.get_list("set-cookie")
+    session_headers = [h for h in set_cookies if h.startswith(f"{SESSION_COOKIE_NAME}=")]
+    state_clear_headers = [h for h in set_cookies if h.startswith(f"{OAUTH_STATE_COOKIE_NAME}=")]
+    assert len(session_headers) == 1
+    assert "httponly" in session_headers[0].lower()
+    assert "secure" in session_headers[0].lower()
+    assert len(state_clear_headers) == 1
+    assert 'max-age=0' in state_clear_headers[0].lower() or '=""' in state_clear_headers[0]
+
+
+# =============================================================================
+# Test 14 — Logout Invalidates Session Cookie
+# =============================================================================
+@pytest.mark.asyncio
+async def test_14_logout_invalidates_cookie(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """POST /auth/logout clears the session cookie so subsequent GET /auth/me returns 401."""
+    cfg = test_settings.model_copy(
+        update={
+            "demo_mode": True,
+            "session_secret": "logout-test-secret-key-minimum-32-characters!",
+        }
+    )
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/auth/demo-login")
+        assert login.status_code == 200
+        me_ok = await client.get("/auth/me")
+        assert me_ok.status_code == 200
+        assert "oauth_token_enc" not in me_ok.json()
+
+        logout = await client.post("/auth/logout")
+        assert logout.status_code == 200
+        assert logout.json() == {"ok": True}
+
+        me_after = await client.get("/auth/me")
+        assert me_after.status_code == 401

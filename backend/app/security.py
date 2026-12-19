@@ -1,4 +1,4 @@
-"""Security primitives: AES-256-GCM token encryption and Pub/Sub OIDC JWT verification."""
+"""Security primitives: AES-256-GCM encryption, signed HttpOnly sessions, and Pub/Sub OIDC verification."""
 
 from __future__ import annotations
 
@@ -12,13 +12,18 @@ import httpx
 import jwt
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from jwt import PyJWKClient
 
 from app.config import Settings
 
 # Wire format: 1-byte version (0x01) + 12-byte random nonce + ciphertext||16-byte GCM tag
 _VERSION_BYTE = b"\x01"
 _NONCE_SIZE = 12
+
+# Cookie constants
+SESSION_COOKIE_NAME = "mailsquish_session"
+OAUTH_STATE_COOKIE_NAME = "oauth_state"
+SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60  # 7 days
+OAUTH_STATE_MAX_AGE_SECONDS = 10 * 60  # 10 minutes
 
 
 def encrypt_token(plaintext: str, key: bytes) -> bytes:
@@ -64,6 +69,57 @@ def decrypt_token_dict(blob: bytes, key: bytes) -> Dict[str, Any]:
         raise ValueError("Decrypted token payload is not a JSON object")
     return parsed
 
+
+# =============================================================================
+# Signed HttpOnly Session Cookies (HMAC-SHA256 JWT)
+# =============================================================================
+
+class SessionAuthError(Exception):
+    """Raised when the signed session cookie is missing, invalid, or expired."""
+
+
+def create_session_token(
+    user_id: str,
+    email: str,
+    settings: Settings,
+    max_age_seconds: int = SESSION_MAX_AGE_SECONDS,
+) -> str:
+    """Issue a signed HS256 JWT storing ``user_id`` and ``email`` for the session cookie."""
+    now = int(time.time())
+    payload = {
+        "user_id": str(user_id),
+        "email": email.lower(),
+        "iat": now,
+        "exp": now + max_age_seconds,
+    }
+    return jwt.encode(
+        payload,
+        settings.resolved_session_secret(),
+        algorithm="HS256",
+    )
+
+
+def verify_session_token(token: Optional[str], settings: Settings) -> Dict[str, Any]:
+    """Verify and decode a signed HS256 session cookie token."""
+    if not token:
+        raise SessionAuthError("Missing session cookie")
+    try:
+        claims = jwt.decode(
+            token,
+            settings.resolved_session_secret(),
+            algorithms=["HS256"],
+        )
+    except jwt.PyJWTError as exc:
+        raise SessionAuthError(f"Invalid or expired session: {exc}") from exc
+
+    if not claims.get("user_id") or not claims.get("email"):
+        raise SessionAuthError("Session token missing required claims")
+    return claims
+
+
+# =============================================================================
+# Google Cloud Pub/Sub OIDC Push JWT Verification
+# =============================================================================
 
 class OIDCVerificationError(Exception):
     """Raised when a Google Pub/Sub push OIDC Bearer JWT fails verification."""
@@ -130,72 +186,5 @@ async def verify_pubsub_oidc(
             raise OIDCVerificationError("OIDC service account email mismatch")
         if str(claims.get("email_verified", "false")).lower() != "true":
             raise OIDCVerificationError("OIDC service account email not verified")
-
-    return claims
-
-
-# =============================================================================
-# Neon Managed Better Auth JWT Verification (JWKS)
-# =============================================================================
-
-class NeonAuthError(Exception):
-    """Raised when a Neon Auth Bearer JWT is missing, invalid, or expired."""
-
-
-_jwks_clients: Dict[str, PyJWKClient] = {}
-
-
-def _get_jwks_client(jwks_url: str) -> PyJWKClient:
-    client = _jwks_clients.get(jwks_url)
-    if client is None:
-        client = PyJWKClient(jwks_url, cache_keys=True, lifespan=300)
-        _jwks_clients[jwks_url] = client
-    return client
-
-
-def verify_neon_auth_jwt(
-    authorization_header: Optional[str],
-    settings: Settings,
-) -> Dict[str, Any]:
-    """Verify a Neon Auth Bearer JWT against ``NEON_AUTH_JWKS_URL``.
-
-    Validates signature via JWKS (EdDSA / RS256 / ES256), expiration, and issuer
-    (when ``NEON_AUTH_BASE_URL`` is configured). Returns decoded JWT claims
-    containing ``sub`` (Neon Auth user ID) and optionally ``email`` / ``name``.
-    """
-    if not authorization_header or not authorization_header.startswith("Bearer "):
-        raise NeonAuthError("Missing or malformed Bearer Authorization header")
-
-    token = authorization_header.split(" ", 1)[1].strip()
-    if not token or token.count(".") != 2:
-        raise NeonAuthError("Invalid JWT structure")
-
-    jwks_url = settings.neon_auth_jwks_url.strip()
-    if not jwks_url:
-        raise NeonAuthError("NEON_AUTH_JWKS_URL is not configured")
-
-    try:
-        jwk_client = _get_jwks_client(jwks_url)
-        signing_key = jwk_client.get_signing_key_from_jwt(token)
-        decode_kwargs: Dict[str, Any] = {
-            "algorithms": ["EdDSA", "RS256", "ES256"],
-            "options": {"verify_aud": False},
-        }
-        claims = jwt.decode(token, signing_key.key, **decode_kwargs)
-    except jwt.PyJWTError as exc:
-        raise NeonAuthError(f"Invalid Neon Auth JWT: {exc}") from exc
-
-    if not claims.get("sub"):
-        raise NeonAuthError("JWT missing required 'sub' claim")
-
-    # Validate issuer origin matches NEON_AUTH_BASE_URL when configured
-    base_url = settings.neon_auth_base_url.strip().rstrip("/")
-    iss = str(claims.get("iss", "")).rstrip("/")
-    if base_url and iss:
-        # Neon Auth issuer may be either the origin or full base URL
-        base_origin = base_url.split("/", 3)[:3]
-        base_origin_str = "/".join(base_origin)
-        if iss not in (base_url, base_origin_str):
-            raise NeonAuthError(f"Unexpected JWT issuer: {iss}")
 
     return claims

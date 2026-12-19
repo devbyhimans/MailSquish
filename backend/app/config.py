@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import base64
 import os
+import secrets
 from functools import lru_cache
-from typing import List
+from typing import List, Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_EPHEMERAL_DEMO_KEY: bytes = os.urandom(32)
+_EPHEMERAL_DEMO_SESSION_SECRET: str = secrets.token_urlsafe(48)
 
 
 class Settings(BaseSettings):
     """Typed environment settings for MailSquish.
 
     No API keys or LLM model names are hardcoded in source logic;
-    model IDs must be supplied via environment variables (.env).
+    model IDs must be supplied via environment variables (.env / .env.local).
     """
 
     model_config = SettingsConfigDict(
@@ -27,15 +31,19 @@ class Settings(BaseSettings):
     app_env: str = "development"
     demo_mode: bool = True
     log_level: str = "INFO"
+    frontend_url: str = "http://localhost:3000"
     allowed_origins: str = "http://localhost:3000"
+
+    # Signed HttpOnly session cookies
+    session_secret: str = ""
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
     # Storage (Neon Postgres provides DATABASE_URL [pooled] and DATABASE_URL_UNPOOLED [direct])
     database_url: str = "postgresql://mailsquish:mailsquish@localhost:5432/mailsquish"
     database_url_unpooled: str = ""
     neon_branch: str = ""
     neon_branch_id: str = ""
-    neon_auth_base_url: str = ""
-    neon_auth_jwks_url: str = ""
     redis_url: str = "redis://localhost:6379/0"
     use_in_memory_demo_store: bool = False
 
@@ -82,14 +90,22 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> List[str]:
-        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+        """Explicit CORS origin allowlist (never returns '*' when credentials are enabled)."""
+        origins: List[str] = []
+        for raw in self.allowed_origins.split(","):
+            item = raw.strip().rstrip("/")
+            if item and item != "*" and item not in origins:
+                origins.append(item)
+        fe = self.frontend_url.strip().rstrip("/")
+        if fe and fe != "*" and fe not in origins:
+            origins.append(fe)
+        return origins
 
     def resolved_encryption_key(self) -> bytes:
         """Return a 32-byte AES-256 key decoded from TOKEN_ENCRYPTION_KEY.
 
         In production (DEMO_MODE=false), raises if TOKEN_ENCRYPTION_KEY is missing.
-        In DEMO_MODE=true, generates an ephemeral process key if unset so local
-        sandbox runs never persist plaintext tokens.
+        In DEMO_MODE=true, uses an ephemeral process key if unset.
         """
         raw = self.token_encryption_key.strip()
         if not raw:
@@ -98,7 +114,6 @@ class Settings(BaseSettings):
                     "TOKEN_ENCRYPTION_KEY must be set when DEMO_MODE=false"
                 )
             return _EPHEMERAL_DEMO_KEY
-        # Support both urlsafe base64 and standard base64
         padded = raw + "=" * (-len(raw) % 4)
         key = base64.urlsafe_b64decode(padded.encode("utf-8"))
         if len(key) != 32:
@@ -107,8 +122,20 @@ class Settings(BaseSettings):
             )
         return key
 
+    def resolved_session_secret(self) -> str:
+        """Return signing secret for HttpOnly session cookies.
 
-_EPHEMERAL_DEMO_KEY: bytes = os.urandom(32)
+        In production (DEMO_MODE=false), raises if SESSION_SECRET is missing.
+        In DEMO_MODE=true, uses an ephemeral process secret if unset.
+        """
+        raw = self.session_secret.strip()
+        if not raw:
+            if not self.demo_mode:
+                raise RuntimeError(
+                    "SESSION_SECRET must be set when DEMO_MODE=false"
+                )
+            return _EPHEMERAL_DEMO_SESSION_SECRET
+        return raw
 
 
 @lru_cache(maxsize=1)

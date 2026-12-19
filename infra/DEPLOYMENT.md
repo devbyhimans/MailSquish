@@ -1,111 +1,65 @@
-# MailSquish — Deployment Guide ($0 Free-Tier Stack)
+# MailSquish — Deployment Guide (Render + Vercel + Neon + Upstash)
 
-## 1. Local Full-Stack Run (`DEMO_MODE=true`)
-
-From `/infra`:
-```bash
-docker compose up --build
-```
-Services started:
-- **Postgres 16** — `localhost:5432` (auto-applies `backend/migrations/001_init.sql`)
-- **Redis 7** — `localhost:6379` (sync locks, `sender_rules` cache, LLM circuit breakers)
-- **FastAPI Backend** — `http://localhost:8000` (`/docs` for OpenAPI, `/api/simulate-email` for sandbox)
-- **Async Worker Pool** — `python -m app.worker` (`FOR UPDATE SKIP LOCKED`)
-- **Next.js Dashboard** — `http://localhost:3000`
-
-### Running Without Docker (Demo Sandbox)
-```powershell
-# Backend (from /backend)
-$env:DEMO_MODE="true"
-$env:USE_IN_MEMORY_DEMO_STORE="true"
-.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
-
-# Frontend (from /frontend)
-npm run dev
-```
+## 1. Architecture
+- **Frontend (Vercel)**: `/frontend` — Next.js 15.5 (Obsidian Precision UI). Uses FastAPI Google OAuth `HttpOnly` session cookies (`credentials: "include"`).
+- **Backend API (Render)**: `/backend` — FastAPI Docker Web Service (`mailsquish-api`). Handles Google OAuth (`/auth/google`, `/auth/google/callback`, `/auth/me`, `/auth/logout`), Gmail API, Pub/Sub webhook, LLM router, and Telegram webhooks.
+- **Database (Neon)**: External Serverless Postgres (`DATABASE_URL` pooled with `statement_cache_size=0`, `DATABASE_URL_UNPOOLED` for DDL migrations).
+- **Cache / Locks / Circuit Breakers (Upstash)**: External Redis (`rediss://...`).
+- **Google Cloud (Config Only)**: OAuth 2.0 Web Client, Gmail API, Pub/Sub topic & push subscription, IAM service account.
 
 ---
 
-## 2. Free-Tier Production Stack (<50 Real Users at $0/mo)
-
-| Layer | Provider | Free Tier |
-|---|---|---|
-| PostgreSQL | **Neon** | 0.5 GB storage, serverless Postgres |
-| Redis | **Upstash** | 10k commands/day serverless Redis |
-| Backend API + Worker | **Google Cloud Run** or **Render** | Generous free requests / free web service |
-| Frontend Dashboard | **Vercel** | Unlimited hobby deploys |
-
-### Backend Environment Variables
-Copy `.env.example` and configure:
+## 2. Backend Environment Variables (Render — `mailsquish-api`)
+Copy values from your local `.env.local` (never commit secrets):
+- `APP_ENV=production`
 - `DEMO_MODE=false`
 - `USE_IN_MEMORY_DEMO_STORE=false`
-- `DATABASE_URL` → Neon connection string (`sslmode=require`)
-- `REDIS_URL` → Upstash `rediss://` URL
-- `TOKEN_ENCRYPTION_KEY` → Generate 32-byte key:
-  ```bash
-  python -c "import os,base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
-  ```
-- `CRON_SECRET` → Random secret for `POST /internal/cron/renew-watches`
-- `GROQ_API_KEY`, `GROQ_MODEL=openai/gpt-oss-20b`
-- `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite`
-- `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CF_MODEL=@cf/meta/llama-3.2-3b-instruct`
-- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`
-- `ALLOWED_ORIGINS` → Your Vercel frontend URL
+- `FRONTEND_URL=https://mail-squish.vercel.app`
+- `ALLOWED_ORIGINS=https://mail-squish.vercel.app`
+- `SESSION_SECRET=<generate with python -c "import secrets; print(secrets.token_urlsafe(48))">`
+- `COOKIE_SECURE=true`
+- `COOKIE_SAMESITE=lax` *(use `lax` when Vercel reverse-proxies via `BACKEND_INTERNAL_URL`; use `none` only if calling Render cross-origin directly)*
+- `DATABASE_URL`, `DATABASE_URL_UNPOOLED`
+- `REDIS_URL` (`rediss://...`)
+- `TOKEN_ENCRYPTION_KEY`, `CRON_SECRET`
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
+- `GOOGLE_REDIRECT_URI=https://mailsquish.onrender.com/auth/google/callback` *(or `https://mail-squish.vercel.app/auth/google/callback` if using Vercel reverse proxy)*
+- `GOOGLE_PUBSUB_TOPIC`, `GOOGLE_PUBSUB_AUDIENCE`, `GOOGLE_PUBSUB_SERVICE_ACCOUNT`
+- `GROQ_API_KEY`, `GROQ_MODEL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CF_MODEL`
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_DEFAULT_CHAT_ID` *(optional until Telegram is wired)*
 
-### Deploy Backend on Cloud Run
+---
+
+## 3. Frontend Environment Variables (Vercel — `mail-squish`)
+Set **Root Directory** to `frontend`.
+
+**Recommended (First-Party `SameSite=Lax` Cookies via Next.js Rewrite Proxy):**
+- `BACKEND_INTERNAL_URL=https://mailsquish.onrender.com`
+- Leave `NEXT_PUBLIC_API_URL` **empty/unset** so browser calls `/auth/*` and `/api/v1/*` on the same Vercel origin.
+
+**Direct Cross-Origin Alternative:**
+- `NEXT_PUBLIC_API_URL=https://mailsquish.onrender.com`
+- Set `COOKIE_SAMESITE=none` and `COOKIE_SECURE=true` on Render.
+
+*(Any old `NEON_AUTH_*` vars can be safely removed from both Vercel and Render.)*
+
+---
+
+## 4. Google Cloud Console Checklist
+1. Enable **Gmail API** and **Cloud Pub/Sub API**.
+2. Set OAuth Consent Screen to **In Production** (unverified mode supports up to 100 users and avoids the 7-day Testing refresh-token expiry).
+   - Scopes: `openid`, `email`, `profile`, `https://www.googleapis.com/auth/gmail.modify` (never delete scopes).
+3. Add your callback URI to **Authorized Redirect URIs**:
+   - `https://mailsquish.onrender.com/auth/google/callback` (direct)
+   - and/or `https://mail-squish.vercel.app/auth/google/callback` (if using Vercel proxy)
+4. Grant `gmail-api-push@system.gserviceaccount.com` the **Pub/Sub Publisher** role on your topic.
+5. Point Pub/Sub push subscription to `https://mailsquish.onrender.com/webhooks/gmail` with OIDC auth enabled.
+
+---
+
+## 5. Local Docker Run (`DEMO_MODE=true`)
 ```bash
-gcloud run deploy mailsquish-api \
-  --source ./backend \
-  --region us-central1 \
-  --allow-unauthenticated
+cd infra
+docker compose up --build
 ```
-For the worker process, deploy a second service/job running `python -m app.worker` (same image & env vars).
-
-### Deploy Frontend on Vercel
-1. Import repo in Vercel and set **Root Directory** to `frontend`.
-2. Set `NEXT_PUBLIC_API_URL` to your Cloud Run / Render backend URL.
-3. Deploy (uses `frontend/vercel.json`).
-
----
-
-## 3. Google Cloud Console Checklist
-
-1. **Create GCP Project** and enable:
-   - **Gmail API**
-   - **Cloud Pub/Sub API**
-2. **OAuth Consent Screen (CRITICAL)**:
-   - Configure scopes: `gmail.modify` (do **NOT** request `gmail.full` / delete scopes), `openid`, `email`, `profile`.
-   - Set publishing status to **In Production** (unverified mode supports up to **100 users**).
-   - Why? Leaving the app in *Testing* mode causes Google OAuth refresh tokens to expire every **7 days**.
-3. **Create OAuth 2.0 Web Client**:
-   - Add authorized redirect URI matching `GOOGLE_REDIRECT_URI`.
-4. **Create Pub/Sub Topic & Push Subscription**:
-   - Topic: `projects/<PROJECT_ID>/topics/mailsquish-gmail`
-   - Grant `gmail-api-push@system.gserviceaccount.com` the **Pub/Sub Publisher** role on the topic.
-   - Create a Push Subscription pointing to `https://<BACKEND_URL>/webhooks/gmail`.
-   - Enable **Authentication** (OIDC token) using your push service account (`GOOGLE_PUBSUB_SERVICE_ACCOUNT`) and audience (`GOOGLE_PUBSUB_AUDIENCE`).
-5. **Schedule Watch Renewal Cron (Every 24h)**:
-   - Use Cloud Scheduler or GitHub Actions cron to call:
-     ```bash
-     curl -X POST https://<BACKEND_URL>/internal/cron/renew-watches \
-       -H "X-Cron-Secret: $CRON_SECRET"
-     ```
-
----
-
-## 4. Wire Telegram Bot Webhook
-
-1. Create a bot via `@BotFather` and copy `TELEGRAM_BOT_TOKEN`.
-2. Register the webhook with secret header verification:
-   ```bash
-   curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "url": "https://<BACKEND_URL>/webhooks/telegram",
-       "secret_token": "'"${TELEGRAM_WEBHOOK_SECRET}"'"
-     }'
-   ```
-3. Every `urgent` and `interesting` alert includes inline feedback buttons:
-   - `fb:vip:{msg_id}` → Upserts VIP rule + clears Redis cache
-   - `fb:mute:{msg_id}` → Upserts Mute rule + clears Redis cache
-   - `fb:wrong:{msg_id}` → Flags `processed_emails.user_override` + clears Redis cache
+Open `http://localhost:3000` and click **Enter Local Demo** (or configure Google OAuth locally with `http://localhost:8000/auth/google/callback`).

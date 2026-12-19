@@ -1,5 +1,6 @@
-import { authClient } from "./auth/client";
 import type {
+  AuthUser,
+  HealthStatus,
   OverviewStats,
   ProcessedEmail,
   RuleAction,
@@ -10,52 +11,71 @@ import type {
 } from "./types";
 
 const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "";
 
-async function getBearerHeader(): Promise<Record<string, string>> {
-  if (typeof window === "undefined") return {};
-  try {
-    const session = await authClient.getSession();
-    if (!session?.data?.user) return {};
-    const res = await authClient.token();
-    const token = res?.data?.token;
-    if (token) return { Authorization: `Bearer ${token}` };
-  } catch {
-    // No active Neon Auth session
+function buildUrl(path: string): string {
+  // When using Next.js reverse-proxy rewrites (NEXT_PUBLIC_API_URL unset),
+  // map /api/* -> /api/v1/* while keeping /auth/* and /health directly.
+  if (!API_BASE) {
+    if (path.startsWith("/api/")) {
+      return `/api/v1/${path.slice(5)}`;
+    }
+    return path;
   }
-  return {};
+  return `${API_BASE}${path}`;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const authHeader = await getBearerHeader();
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(buildUrl(path), {
     ...init,
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...authHeader,
       ...(init?.headers ?? {}),
     },
     cache: "no-store",
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`API ${res.status}: ${text || res.statusText}`);
+    throw new ApiError(res.status, text || res.statusText || `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
+
+export const authApi = {
+  googleLoginUrl: () => buildUrl("/auth/google"),
+  health: () => apiFetch<HealthStatus>("/health"),
+  me: () => apiFetch<AuthUser>("/auth/me"),
+  logout: () => apiFetch<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+  demoLogin: () =>
+    apiFetch<{ ok: boolean; user: AuthUser }>("/auth/demo-login", {
+      method: "POST",
+    }),
+};
 
 export const api = {
   getOverview: () => apiFetch<OverviewStats>("/api/overview"),
   listProcessed: (bucket?: string) =>
     apiFetch<ProcessedEmail[]>(
-      bucket ? `/api/processed-emails?bucket=${encodeURIComponent(bucket)}` : "/api/processed-emails"
+      bucket
+        ? `/api/processed-emails?bucket=${encodeURIComponent(bucket)}`
+        : "/api/processed-emails"
     ),
   rescueEmail: (processedId: string) =>
     apiFetch<{ ok: boolean; email: ProcessedEmail; rule: SenderRule }>(
       `/api/processed-emails/${encodeURIComponent(processedId)}/rescue`,
       { method: "POST" }
     ),
-  getInterests: () => apiFetch<{ interests_prompt: string }>("/api/settings/interests"),
+  getInterests: () =>
+    apiFetch<{ interests_prompt: string }>("/api/settings/interests"),
   updateInterests: (interests_prompt: string) =>
     apiFetch<{ interests_prompt: string }>("/api/settings/interests", {
       method: "PUT",

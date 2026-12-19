@@ -71,3 +71,22 @@ export type SimulatorPreset =
   | "recruiter_interview"
   | "saas_newsletter"
   | "prompt_injection";
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  display_name: string;
+  interests_prompt: string;
+  gmail_connected: boolean;
+  telegram_connected: boolean;
+  watch_expires_at: string | null;
+  is_active: boolean;
+}
+
+export interface HealthStatus {
+  status: string;
+  service: string;
+  demo_mode: boolean;
+  store_type: string;
+  neon_branch?: string;
+}

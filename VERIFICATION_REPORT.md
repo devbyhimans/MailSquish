@@ -284,3 +284,194 @@ All created files are listed in Section 1 above. You can initialize git with `gi
   - Verify `docker compose up --build` on a Docker-enabled host.
   - Upgrade `next` from `15.1.6` to the latest patched 15.x release (to address `CVE-2025-66478` and align with `@neon/auth`'s optional `next >= 16.0.0` peer range if upgrading to Next 16).
   - Upgrade Node.js from `22.17.0` to `>=22.20.0` to install local Neon agent skills (`neon skills -y --global --agent antigravity --agent gemini-cli`).
+
+---
+
+## 7. Frontend Redesign Verification ("Obsidian Precision")
+
+Completed a full visual & UX redesign of `/frontend` only (dark-first **Obsidian Precision** `#09090B` + **Porcelain Precision** light mode `#FAFAFA`, `Geist` + `Geist_Mono`, crisp sidebar workspace shell, 5 views, slide-over Email Inspector Drawer, and undo-enabled Toast stack). **Zero files modified in `/backend`, `/infra`, `lib/api.ts`, `lib/types.ts`, `lib/auth/*`, or `app/api/auth/[...path]/route.ts`.**
+
+### Security Version Check
+- `frontend/package.json` is already patched on `next@^15.5.31`, `react@^19.2.9`, `react-dom@^19.2.9`, and `eslint-config-next@^15.5.31` (clearing `CVE-2025-66478` / `CVE-2025-55182`).
+- Removed `canvas-confetti` and `@types/canvas-confetti`.
+
+### Modified, Added & Deleted Frontend Files
+- **Deleted** (`frontend/components/jelly/`): `BouncyCard.tsx`, `JellyButton.tsx`, `JellyToggle.tsx`, `SquishBadge.tsx`, `index.ts`
+- **Added** (`frontend/components/ui/`): `Badge.tsx`, `Button.tsx`, `Card.tsx`, `Drawer.tsx`, `EmailInspectorDrawer.tsx`, `EmptyState.tsx`, `LogoMark.tsx`, `Skeleton.tsx`, `Switch.tsx`, `ThemeToggle.tsx`, `Toast.tsx`, `index.ts`
+- **Added** (`frontend/components/views/`): `SetupAccountView.tsx`
+- **Modified**: `frontend/package.json`, `frontend/package-lock.json`, `frontend/tailwind.config.ts`, `frontend/app/globals.css`, `frontend/app/layout.tsx`, `frontend/app/icon.svg`, `frontend/app/page.tsx`, `frontend/components/views/OverviewView.tsx`, `frontend/components/views/DigestWizardView.tsx`, `frontend/components/views/SimulatorView.tsx`, `frontend/components/views/BrainRulesView.tsx`, `frontend/components/views/AuthPanel.tsx`
+- **Leftover reference check**: Grep confirmed `0` remaining references to `components/jelly`, `canvas-confetti`, `JellyButton`, `BouncyCard`, `SquishBadge`, `JellyToggle`, `border-b-4`, `font-display`, `text-plum`, or `bg-cream`.
+
+### Verbatim `npm run lint`, `npx tsc --noEmit`, and `npm run build` Output
+```text
+> mailsquish-frontend@1.0.0 lint
+> eslint .
+
+
+> mailsquish-frontend@1.0.0 build
+> next build
+
+   ▲ Next.js 15.5.31
+   - Environments: .env.local
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully in 11.5s
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/5) ...
+   Generating static pages (1/5) 
+   Generating static pages (2/5) 
+   Generating static pages (3/5) 
+ ✓ Generating static pages (5/5)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                     123 kB         225 kB
+├ ○ /_not-found                            994 B         104 kB
+├ ƒ /api/auth/[...path]                    123 B         103 kB
+└ ○ /icon.svg                                0 B            0 B
++ First Load JS shared by all             103 kB
+  ├ chunks/255-7494a9ede854e6b1.js       46.6 kB
+  ├ chunks/4bd1b696-c023c6e3521b1417.js  54.2 kB
+  └ other shared chunks (total)          1.96 kB
+
+
+○  (Static)  prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
+```
+*(Command exited with code `0`; `npx tsc --noEmit` produced zero errors; `eslint .` produced zero errors/warnings.)*
+
+### Local SSR & End-to-End API Smoke Check
+```text
+FRONTEND SSR HTTP: 200 len=35323
+HAS_ANTI_FLASH_SCRIPT: True
+HAS_GEIST_FONT: True
+ICON_SVG HTTP: 200
+SIM_NEWSLETTER: status=processed stage=stage1 bucket=useless latency_ms=1
+SIM_INTERVIEW: status=processed stage=stage2 bucket=interesting latency_ms=666
+RULE_ADD: id=7f174e0a-4da2-4c48-b8db-425604e2dace pattern=qa@example.com action=vip
+RULE_DEL: deleted=True
+RESCUE: ok=True new_bucket=urgent
+```
+
+### Browser Check Status
+- Automated `chrome_devtools` browser verification timed out waiting for Chrome's remote-debugging approval (`chrome://inspect/#remote-debugging` → click **Allow**), so interactive visual inspection of `1440px` / `390px` viewports and Dark/Light theme toggle should be confirmed manually once Chrome remote debugging is enabled (or directly on the Vercel preview deployment).
+
+---
+
+## 8. Auth Cutover, Live Integration Audit & Deployment Push
+
+Replaced `@neon/auth` with unified **FastAPI Google OAuth 2.0 + signed `HttpOnly` session cookies** (HMAC-SHA256 JWT, 7-day TTL, CSRF `oauth_state` cookie, strict `Depends(get_current_user)` multi-tenant isolation on every `/api/*` endpoint) while preserving the **Obsidian Precision** UI and **Neon Postgres** database intact.
+
+### 8.1 Verbatim `pytest -v` Output (14 Tests)
+```text
+============================= test session starts =============================
+platform win32 -- Python 3.14.3, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\himan\Desktop\mailquish\backend\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\himan\Desktop\mailquish\backend
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, asyncio-1.5.0, respx-0.23.1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 14 items
+
+tests/test_mailsquish.py::test_01_pubsub_idempotency PASSED              [  7%]
+tests/test_mailsquish.py::test_02_skip_locked_concurrency PASSED         [ 14%]
+tests/test_mailsquish.py::test_03_stale_history_cursor_recovery PASSED   [ 21%]
+tests/test_mailsquish.py::test_04_stage1_deterministic_filter PASSED     [ 28%]
+tests/test_mailsquish.py::test_05_prompt_injection_sanitization_and_invalid_json PASSED [ 35%]
+tests/test_mailsquish.py::test_06_circuit_breaker_failover PASSED        [ 42%]
+tests/test_mailsquish.py::test_07_all_providers_down_backoff_and_dlq PASSED [ 50%]
+tests/test_mailsquish.py::test_08_token_encryption_security PASSED       [ 57%]
+tests/test_mailsquish.py::test_09_telegram_feedback_loop PASSED          [ 64%]
+tests/test_mailsquish.py::test_10_watch_renewal_and_safety_guards PASSED [ 71%]
+tests/test_mailsquish.py::test_11_unauthenticated_api_rejected PASSED    [ 78%]
+tests/test_mailsquish.py::test_12_multi_tenant_isolation PASSED          [ 85%]
+tests/test_mailsquish.py::test_13_oauth_state_csrf_and_cookie_flags PASSED [ 92%]
+tests/test_mailsquish.py::test_14_logout_invalidates_cookie PASSED       [100%]
+
+======================= 14 passed, 6 warnings in 8.72s ========================
+```
+*(Warnings are harmless `httpx` deprecation notices for per-request `cookies=` in test helpers.)*
+
+### 8.2 Verbatim Frontend `npm run lint`, `npm run build`, and `npx tsc --noEmit` Output
+```text
+> mailsquish-frontend@1.0.0 lint
+> eslint .
+
+
+> mailsquish-frontend@1.0.0 build
+> next build
+
+   ▲ Next.js 15.5.31
+   - Environments: .env.local
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully in 21.1s
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/5) ...
+   Generating static pages (1/5) 
+   Generating static pages (2/5) 
+   Generating static pages (3/5) 
+ ✓ Generating static pages (5/5)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                    57.8 kB         161 kB
+├ ○ /_not-found                            994 B         104 kB
+└ ○ /icon.svg                                0 B            0 B
++ First Load JS shared by all             103 kB
+  ├ chunks/255-7494a9ede854e6b1.js       46.6 kB
+  ├ chunks/4bd1b696-c023c6e3521b1417.js  54.2 kB
+  └ other shared chunks (total)          1.96 kB
+
+
+○  (Static)  prerendered as static content
+```
+*(Command exited with code `0`; `npx tsc --noEmit` exited `0` with zero errors. Bundle size dropped from `123 kB` / `225 kB` → **`57.8 kB` / `161 kB`** after removing `@neon/auth` and `canvas-confetti`.)*
+
+### 8.3 Redacted Live Integration Health Table (Zero Raw Secrets)
+
+| Integration | Env Vars | Status | Details |
+|---|---|---|---|
+| **Neon Postgres** | `DATABASE_URL` (`SET`), `DATABASE_URL_UNPOOLED` (`SET`) | **PASS** | Tables `['email_jobs', 'processed_emails', 'sender_rules', 'users']`, `missing=[]`, counts `{'email_jobs': 4, 'processed_emails': 4, 'sender_rules': 2, 'users': 2}` |
+| **Upstash Redis** | `REDIS_URL` (`SET`) | **PASS** | `ping=True`, `lock_acquire=True`, `lock_coalesce=True`, `cb_roundtrip=CLOSED` |
+| **Groq** | `GROQ_API_KEY` (`SET`), `GROQ_MODEL` (`openai/gpt-oss-20b`) | **PASS** | `valid_json=True`, `bucket=interesting`, `confidence=0.9` |
+| **Gemini** | `GEMINI_API_KEY` (`SET`), `GEMINI_MODEL` (`gemini-3.5-flash-lite`) | **PASS** | `valid_json=True`, `bucket=urgent`, `confidence=1.0` |
+| **Cloudflare AI** | `CLOUDFLARE_ACCOUNT_ID` / `TOKEN` (`SET`), `CF_MODEL` (`@cf/meta/llama-3.2-3b-instruct`) | **PASS** | `valid_json=True`, `bucket=interesting`, `confidence=0.8` |
+| **Google OAuth** | `GOOGLE_CLIENT_ID`, `SECRET`, `REDIRECT_URI`, `PUBSUB_TOPIC` (all `SET`) | **PASS** | `GET /auth/google` → `HTTP 302`, `has_gmail_modify=True`, `has_state=True`, `sets_oauth_state_cookie=True` |
+| **Telegram Bot** | `TELEGRAM_BOT_TOKEN` (`SET`) | **PASS** | `getMe` → `@mailsquish_notifications_bot` |
+
+### 8.4 Authenticated Cookie Session + 3-Email Smoke Test Output
+```text
+GOOGLE_AUTH_REDIRECT: HTTP 302 has_gmail_modify=True has_state=True sets_oauth_state_cookie=True
+DEMO_LOGIN: HTTP 200 has_session_cookie=True
+AUTH_ME: HTTP 200 email=demo@mailsquish.local
+  SMOKE [saas_newsletter]: HTTP 200 stage=stage1 bucket=useless confidence=0.97 provider=None latency_ms=361 action=archived_ai_filtered
+  SMOKE [recruiter_interview]: HTTP 200 stage=stage2 bucket=interesting confidence=0.95 provider=groq latency_ms=631 action=left_in_inbox
+  SMOKE [prompt_injection]: HTTP 200 stage=stage2 bucket=useless confidence=0.99 provider=groq latency_ms=619 action=archived_ai_filtered
+```
+
+### 8.5 Production Env Var Diff (Before Merging to `main`)
+
+| Host | Action | Variable | Value / Note |
+|---|---|---|---|
+| **Render (`mailsquish-api`)** | **ADD** | `SESSION_SECRET` | Generate: `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| **Render (`mailsquish-api`)** | **ADD** | `FRONTEND_URL` | `https://mail-squish.vercel.app` |
+| **Render (`mailsquish-api`)** | **ADD** | `COOKIE_SECURE` | `true` |
+| **Render (`mailsquish-api`)** | **ADD** | `COOKIE_SAMESITE` | `lax` (with Vercel proxy) OR `none` (direct cross-origin) |
+| **Render (`mailsquish-api`)** | **UPDATE** | `ALLOWED_ORIGINS` | `https://mail-squish.vercel.app` |
+| **Render (`mailsquish-api`)** | **UPDATE** | `GOOGLE_REDIRECT_URI` | `https://mail-squish.vercel.app/auth/google/callback` (proxy) OR `https://mailsquish.onrender.com/auth/google/callback` (direct) |
+| **Render (`mailsquish-api`)** | **UPDATE** | `GOOGLE_PUBSUB_AUDIENCE` | `https://mailsquish.onrender.com/webhooks/gmail` |
+| **Render (`mailsquish-api`)** | **REMOVE** *(optional)* | `NEON_AUTH_BASE_URL`, `NEON_AUTH_JWKS_URL` | No longer used |
+| **Vercel (`mail-squish`)** | **ADD** *(recommended)* | `BACKEND_INTERNAL_URL` | `https://mailsquish.onrender.com` (enables first-party `SameSite=Lax` cookies) |
+| **Vercel (`mail-squish`)** | **UPDATE** | `NEXT_PUBLIC_API_URL` | Leave **empty/unset** if using `BACKEND_INTERNAL_URL` proxy; else `https://mailsquish.onrender.com` |
+| **Vercel (`mail-squish`)** | **REMOVE** *(optional)* | `NEON_AUTH_BASE_URL`, `NEON_AUTH_JWKS_URL`, `NEON_AUTH_COOKIE_SECRET` | No longer used |
+
+### 8.6 Security Audit & Safe Push Status
+- **Tracked `.env*` files**: `0`
+- **Tracked secret matches** (`gsk_`, `AIza`, `GOCSPX-`, non-placeholder `postgresql://`, `rediss://`, `NEON_AUTH_COOKIE_SECRET`): **`0` matches**
+- **Pushed Branch**: `feat/obsidian-oauth` (kept off `main` intentionally so live Render/Vercel production does not redeploy before `SESSION_SECRET`, `FRONTEND_URL`, `COOKIE_SECURE`, and `COOKIE_SAMESITE` are added on Render).

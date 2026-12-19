@@ -36,8 +36,12 @@ services:
       DEMO_MODE: ${DEMO_MODE:-true}
       USE_IN_MEMORY_DEMO_STORE: "false"
       DATABASE_URL: postgresql://mailsquish:mailsquish@postgres:5432/mailsquish
+      DATABASE_URL_UNPOOLED: postgresql://mailsquish:mailsquish@postgres:5432/mailsquish
       REDIS_URL: redis://redis:6379/0
+      FRONTEND_URL: http://localhost:3000
       ALLOWED_ORIGINS: http://localhost:3000
+      COOKIE_SECURE: "false"
+      COOKIE_SAMESITE: lax
     ports:
       - "8000:8000"
     depends_on:
@@ -57,6 +61,7 @@ services:
       DEMO_MODE: ${DEMO_MODE:-true}
       USE_IN_MEMORY_DEMO_STORE: "false"
       DATABASE_URL: postgresql://mailsquish:mailsquish@postgres:5432/mailsquish
+      DATABASE_URL_UNPOOLED: postgresql://mailsquish:mailsquish@postgres:5432/mailsquish
       REDIS_URL: redis://redis:6379/0
     depends_on:
       postgres:
@@ -69,9 +74,10 @@ services:
       context: ../frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:8000
+        NEXT_PUBLIC_API_URL: ""
+        BACKEND_INTERNAL_URL: http://api:8000
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
+      BACKEND_INTERNAL_URL: http://api:8000
     ports:
       - "3000:3000"
     depends_on:
