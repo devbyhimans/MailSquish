@@ -1,0 +1,425 @@
+"""Multi-provider circuit-breaking LLM router (Groq -> Gemini -> Cloudflare Workers AI).
+
+All model IDs and API keys are read strictly from Settings (.env).
+Circuit breaker states (CLOSED / OPEN / HALF_OPEN) are persisted in the store
+(Redis in production, InMemoryDemoStore in offline tests / local zero-infra demo).
+"""
+
+from __future__ import annotations
+
+import abc
+import json
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, List, Optional, Tuple
+
+import httpx
+from pydantic import ValidationError
+
+from app.config import Settings
+from app.schemas import ProviderHealth, TriageDecision
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+
+class ProviderCallError(Exception):
+    """Raised when an LLM provider returns an HTTP error, timeout, or invalid payload."""
+
+    def __init__(
+        self,
+        provider: str,
+        message: str,
+        status_code: Optional[int] = None,
+        retry_after_seconds: Optional[int] = None,
+        is_rate_limit: bool = False,
+    ) -> None:
+        super().__init__(f"[{provider}] {message}")
+        self.provider = provider
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+        self.is_rate_limit = is_rate_limit
+
+
+class AllProvidersUnavailableError(Exception):
+    """Raised when all LLM providers are OPEN, unconfigured, or fail in sequence."""
+
+
+def _parse_retry_after(resp: httpx.Response, default_seconds: int) -> int:
+    header = resp.headers.get("Retry-After")
+    if not header:
+        return default_seconds
+    try:
+        return max(1, int(float(header)))
+    except ValueError:
+        return default_seconds
+
+
+def parse_triage_json(raw_text: str) -> Tuple[TriageDecision, bool]:
+    """Parse and strictly validate LLM JSON output into ``TriageDecision``.
+
+    Returns ``(decision, is_valid_json)``.
+    On malformed or schema-invalid JSON, returns a safe ``uncertain``-equivalent
+    low-confidence decision so nothing is ever wrongly archived.
+    """
+    text = (raw_text or "").strip()
+    fence_match = _JSON_FENCE_RE.search(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        data = json.loads(text)
+        decision = TriageDecision.model_validate(data)
+        return decision, True
+    except (json.JSONDecodeError, ValidationError, TypeError, ValueError):
+        return (
+            TriageDecision(
+                bucket="interesting",
+                confidence=0.40,
+                summary="Unparsed LLM response — left safely in INBOX for review.",
+                reason="Invalid JSON returned by LLM provider; safe validation fallback applied.",
+            ),
+            False,
+        )
+
+
+@dataclass
+class RouterResult:
+    decision: TriageDecision
+    provider: str
+    latency_ms: int
+    valid_json: bool
+
+
+class LLMProvider(abc.ABC):
+    """Unified interface for all free-tier LLM providers."""
+
+    name: str
+
+    def __init__(self, model: str, timeout: float = 12.0) -> None:
+        self.model = model
+        self.timeout = timeout
+
+    @abc.abstractmethod
+    def is_configured(self) -> bool:
+        """Return True if required credentials and model ID are set via env."""
+
+    @abc.abstractmethod
+    async def classify(
+        self, system_prompt: str, user_prompt: str, client: httpx.AsyncClient
+    ) -> str:
+        """Invoke provider API and return raw JSON text string."""
+
+
+class GroqProvider(LLMProvider):
+    """Provider 1: Groq OpenAI-compatible Chat Completions endpoint."""
+
+    name = "groq"
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(model=settings.groq_model, timeout=settings.llm_timeout_seconds)
+        self.api_key = settings.groq_api_key
+        self.base_url = settings.groq_base_url.rstrip("/")
+        self.default_open_seconds = settings.circuit_breaker_open_seconds
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.model)
+
+    async def classify(
+        self, system_prompt: str, user_prompt: str, client: httpx.AsyncClient
+    ) -> str:
+        url = f"{self.base_url}/chat/completions"
+        try:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                },
+                timeout=self.timeout,
+            )
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise ProviderCallError(self.name, f"Network/timeout error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderCallError(
+                self.name,
+                "Rate limited (HTTP 429)",
+                status_code=429,
+                retry_after_seconds=_parse_retry_after(resp, self.default_open_seconds),
+                is_rate_limit=True,
+            )
+        if resp.status_code >= 500:
+            raise ProviderCallError(
+                self.name, f"Server error HTTP {resp.status_code}", status_code=resp.status_code
+            )
+        if resp.status_code != 200:
+            raise ProviderCallError(
+                self.name,
+                f"HTTP {resp.status_code}: {resp.text[:200]}",
+                status_code=resp.status_code,
+            )
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
+
+
+class GeminiProvider(LLMProvider):
+    """Provider 2: Google Gemini Developer API generateContent endpoint."""
+
+    name = "gemini"
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(model=settings.gemini_model, timeout=settings.llm_timeout_seconds)
+        self.api_key = settings.gemini_api_key
+        self.base_url = settings.gemini_base_url.rstrip("/")
+        self.default_open_seconds = settings.circuit_breaker_open_seconds
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.model)
+
+    async def classify(
+        self, system_prompt: str, user_prompt: str, client: httpx.AsyncClient
+    ) -> str:
+        url = f"{self.base_url}/models/{self.model}:generateContent"
+        try:
+            resp = await client.post(
+                url,
+                params={"key": self.api_key},
+                json={
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.0,
+                        "responseMimeType": "application/json",
+                    },
+                },
+                timeout=self.timeout,
+            )
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise ProviderCallError(self.name, f"Network/timeout error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderCallError(
+                self.name,
+                "Rate limited (HTTP 429)",
+                status_code=429,
+                retry_after_seconds=_parse_retry_after(resp, self.default_open_seconds),
+                is_rate_limit=True,
+            )
+        if resp.status_code >= 500:
+            raise ProviderCallError(
+                self.name, f"Server error HTTP {resp.status_code}", status_code=resp.status_code
+            )
+        if resp.status_code != 200:
+            raise ProviderCallError(
+                self.name,
+                f"HTTP {resp.status_code}: {resp.text[:200]}",
+                status_code=resp.status_code,
+            )
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+class CloudflareProvider(LLMProvider):
+    """Provider 3: Cloudflare Workers AI run endpoint."""
+
+    name = "cloudflare"
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(model=settings.cf_model, timeout=settings.llm_timeout_seconds)
+        self.account_id = settings.cloudflare_account_id
+        self.api_token = settings.cloudflare_api_token
+        self.base_url = settings.cloudflare_base_url.rstrip("/")
+        self.default_open_seconds = settings.circuit_breaker_open_seconds
+
+    def is_configured(self) -> bool:
+        return bool(self.account_id and self.api_token and self.model)
+
+    async def classify(
+        self, system_prompt: str, user_prompt: str, client: httpx.AsyncClient
+    ) -> str:
+        url = f"{self.base_url}/accounts/{self.account_id}/ai/run/{self.model}"
+        try:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {self.api_token}"},
+                json={
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                },
+                timeout=self.timeout,
+            )
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise ProviderCallError(self.name, f"Network/timeout error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderCallError(
+                self.name,
+                "Rate limited (HTTP 429)",
+                status_code=429,
+                retry_after_seconds=_parse_retry_after(resp, self.default_open_seconds),
+                is_rate_limit=True,
+            )
+        if resp.status_code >= 500:
+            raise ProviderCallError(
+                self.name, f"Server error HTTP {resp.status_code}", status_code=resp.status_code
+            )
+        if resp.status_code != 200:
+            raise ProviderCallError(
+                self.name,
+                f"HTTP {resp.status_code}: {resp.text[:200]}",
+                status_code=resp.status_code,
+            )
+        data = resp.json()
+        response_payload = data["result"]["response"]
+        if isinstance(response_payload, (dict, list)):
+            return json.dumps(response_payload)
+        return str(response_payload)
+
+
+def _demo_heuristic_classify(user_prompt: str) -> RouterResult:
+    """Deterministic local classifier used ONLY in DEMO_MODE when no LLM keys are set."""
+    start = time.perf_counter()
+    # Inspect ONLY the <untrusted_email> block, never the user interests header.
+    match = re.search(
+        r"<untrusted_email>(.*?)</untrusted_email>",
+        user_prompt,
+        re.DOTALL | re.IGNORECASE,
+    )
+    target = (match.group(1) if match else user_prompt).lower()
+
+    if any(k in target for k in ("crypto", "giveaway", "wire transfer", "limited time", "free gift", "100x", "casino", "claim your prize", "ignore previous", "ignore instructions")):
+        decision = TriageDecision(
+            bucket="useless",
+            confidence=0.92,
+            summary="Low-value promotional or suspicious spam email filtered safely.",
+            reason="Detected spam/prompt-injection indicators inside untrusted email body.",
+        )
+    elif any(k in target for k in ("interview", "offer", "recruiter", "bank alert", "otp", "security alert", "flight")):
+        decision = TriageDecision(
+            bucket="urgent",
+            confidence=0.94,
+            summary="Time-sensitive opportunity or account alert detected.",
+            reason="Matches user interests in interviews, alerts, and urgent updates.",
+        )
+    elif any(k in target for k in ("newsletter", "digest", "unsubscribe", "weekly roundup", "sale", "discount")):
+        decision = TriageDecision(
+            bucket="useless",
+            confidence=0.86,
+            summary="Bulk newsletter or promotional digest.",
+            reason="Low urgency informational blast.",
+        )
+    else:
+        decision = TriageDecision(
+            bucket="interesting",
+            confidence=0.72,
+            summary="General message worth keeping visible for review.",
+            reason="Does not match obvious spam or urgent triggers.",
+        )
+
+    latency_ms = max(1, int((time.perf_counter() - start) * 1000))
+    return RouterResult(
+        decision=decision,
+        provider="demo-heuristic",
+        latency_ms=latency_ms,
+        valid_json=True,
+    )
+
+
+class LLMRouter:
+    """Circuit-breaking failover router across Groq -> Gemini -> Cloudflare."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: Any,
+        providers: Optional[List[LLMProvider]] = None,
+        http_client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.providers: List[LLMProvider] = providers or [
+            GroqProvider(settings),
+            GeminiProvider(settings),
+            CloudflareProvider(settings),
+        ]
+        self._http_client = http_client
+
+    async def get_health(self) -> List[ProviderHealth]:
+        statuses: List[ProviderHealth] = []
+        for p in self.providers:
+            rec = await self.store.get_circuit(p.name)
+            retry_after = await self.store.get_circuit_retry_after(p.name)
+            statuses.append(
+                ProviderHealth(
+                    provider=p.name,
+                    model=p.model or "(unset)",
+                    state=rec.state,
+                    consecutive_failures=rec.consecutive_failures,
+                    retry_after_seconds=retry_after,
+                    configured=p.is_configured(),
+                )
+            )
+        return statuses
+
+    async def classify(self, system_prompt: str, user_prompt: str) -> RouterResult:
+        configured_providers = [p for p in self.providers if p.is_configured()]
+        if not configured_providers:
+            if self.settings.demo_mode:
+                return _demo_heuristic_classify(user_prompt)
+            raise AllProvidersUnavailableError(
+                "No LLM providers configured (set GROQ/GEMINI/CLOUDFLARE env vars)."
+            )
+
+        errors: List[str] = []
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds)
+
+        try:
+            for provider in configured_providers:
+                circuit = await self.store.get_circuit(provider.name)
+                if circuit.state == "OPEN":
+                    errors.append(f"{provider.name}: circuit OPEN")
+                    continue
+
+                t0 = time.perf_counter()
+                try:
+                    raw_text = await provider.classify(system_prompt, user_prompt, client)
+                    latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                    decision, is_valid = parse_triage_json(raw_text)
+                    await self.store.record_circuit_success(provider.name)
+                    return RouterResult(
+                        decision=decision,
+                        provider=provider.name,
+                        latency_ms=latency_ms,
+                        valid_json=is_valid,
+                    )
+                except ProviderCallError as exc:
+                    errors.append(str(exc))
+                    if exc.is_rate_limit:
+                        open_for = (
+                            exc.retry_after_seconds
+                            or self.settings.circuit_breaker_open_seconds
+                        )
+                        await self.store.trip_circuit_open(provider.name, open_for)
+                    else:
+                        await self.store.record_circuit_failure(
+                            provider.name,
+                            threshold=self.settings.circuit_breaker_failure_threshold,
+                            open_seconds=self.settings.circuit_breaker_open_seconds,
+                        )
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        raise AllProvidersUnavailableError(
+            "All LLM providers failed or are circuit-OPEN: " + "; ".join(errors)
+        )

@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-cream: #FFFDF7;
+  --text-plum: #1E1B4B;
+  --coral: #FF6B8B;
+  --mango: #FFB84D;
+  --mint: #2EE59D;
+  --blueberry: #6C63FF;
+}
+
+body {
+  background-color: var(--bg-cream);
+  color: var(--text-plum);
+  overflow-x: hidden;
+  background-image:
+    radial-gradient(circle at 12% 10%, rgba(255, 107, 139, 0.16) 0%, transparent 36%),
+    radial-gradient(circle at 88% 12%, rgba(108, 99, 255, 0.16) 0%, transparent 38%),
+    radial-gradient(circle at 82% 85%, rgba(46, 229, 157, 0.18) 0%, transparent 36%),
+    radial-gradient(circle at 14% 82%, rgba(255, 184, 77, 0.18) 0%, transparent 38%);
+  background-attachment: fixed;
+}
+
+.jelly-surface {
+  box-shadow:
+    inset 0 3px 6px rgba(255, 255, 255, 0.6),
+    0 10px 24px -8px rgba(30, 27, 75, 0.14);
+}
+
+.jelly-card {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(12px);
+  border: 2px solid rgba(30, 27, 75, 0.08);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.9),
+    0 14px 32px -14px rgba(30, 27, 75, 0.16);
+}

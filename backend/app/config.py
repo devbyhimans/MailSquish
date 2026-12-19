@@ -1,0 +1,116 @@
+"""Application configuration loaded strictly from environment variables."""
+
+from __future__ import annotations
+
+import base64
+import os
+from functools import lru_cache
+from typing import List
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed environment settings for MailSquish.
+
+    No API keys or LLM model names are hardcoded in source logic;
+    model IDs must be supplied via environment variables (.env).
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", ".env.local", "../.env", "../.env.local"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Runtime
+    app_env: str = "development"
+    demo_mode: bool = True
+    log_level: str = "INFO"
+    allowed_origins: str = "http://localhost:3000"
+
+    # Storage (Neon Postgres provides DATABASE_URL [pooled] and DATABASE_URL_UNPOOLED [direct])
+    database_url: str = "postgresql://mailsquish:mailsquish@localhost:5432/mailsquish"
+    database_url_unpooled: str = ""
+    neon_branch: str = ""
+    neon_branch_id: str = ""
+    neon_auth_base_url: str = ""
+    neon_auth_jwks_url: str = ""
+    redis_url: str = "redis://localhost:6379/0"
+    use_in_memory_demo_store: bool = False
+
+    # Security
+    token_encryption_key: str = ""
+    cron_secret: str = ""
+
+    # Google OAuth & Pub/Sub
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
+    google_pubsub_topic: str = ""
+    google_pubsub_audience: str = ""
+    google_pubsub_service_account: str = ""
+
+    # LLM Router (model IDs come from env)
+    llm_timeout_seconds: float = 12.0
+    circuit_breaker_open_seconds: int = 60
+    circuit_breaker_failure_threshold: int = 3
+
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = ""
+
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_model: str = ""
+
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_base_url: str = "https://api.cloudflare.com/client/v4"
+    cf_model: str = ""
+
+    # Telegram
+    telegram_bot_token: str = ""
+    telegram_webhook_secret: str = ""
+    telegram_default_chat_id: str = ""
+
+    # Worker tuning
+    worker_concurrency: int = 4
+    worker_poll_interval_seconds: float = 0.25
+    worker_max_attempts: int = 5
+    classification_archive_threshold: float = 0.80
+
+    @property
+    def cors_origins(self) -> List[str]:
+        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
+    def resolved_encryption_key(self) -> bytes:
+        """Return a 32-byte AES-256 key decoded from TOKEN_ENCRYPTION_KEY.
+
+        In production (DEMO_MODE=false), raises if TOKEN_ENCRYPTION_KEY is missing.
+        In DEMO_MODE=true, generates an ephemeral process key if unset so local
+        sandbox runs never persist plaintext tokens.
+        """
+        raw = self.token_encryption_key.strip()
+        if not raw:
+            if not self.demo_mode:
+                raise RuntimeError(
+                    "TOKEN_ENCRYPTION_KEY must be set when DEMO_MODE=false"
+                )
+            return _EPHEMERAL_DEMO_KEY
+        # Support both urlsafe base64 and standard base64
+        padded = raw + "=" * (-len(raw) % 4)
+        key = base64.urlsafe_b64decode(padded.encode("utf-8"))
+        if len(key) != 32:
+            raise ValueError(
+                f"TOKEN_ENCRYPTION_KEY must decode to exactly 32 bytes (got {len(key)})"
+            )
+        return key
+
+
+_EPHEMERAL_DEMO_KEY: bytes = os.urandom(32)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
