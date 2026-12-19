@@ -162,7 +162,30 @@ async def lifespan(app: FastAPI):
     if not hasattr(app.state, "gmail_client_factory") or app.state.gmail_client_factory is None:
         app.state.gmail_client_factory = lambda access_token: GmailClient(access_token)
 
+    worker_instance: Optional[TriageWorker] = None
+    worker_task: Optional[asyncio.Task[None]] = None
+    if settings.run_embedded_worker:
+        worker_instance = TriageWorker(
+            store=store,
+            llm_router=app.state.llm_router,
+            settings=settings,
+            telegram_notifier=app.state.telegram_notifier,
+            gmail_client_factory=app.state.gmail_client_factory,
+        )
+        worker_task = asyncio.create_task(worker_instance.run_forever())
+        app.state.embedded_worker = worker_instance
+        logger.info("Embedded async triage worker started inside API process")
+    else:
+        app.state.embedded_worker = None
+
     yield
+
+    if worker_instance is not None and worker_task is not None:
+        worker_instance.stop()
+        try:
+            await asyncio.wait_for(worker_task, timeout=5.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            worker_task.cancel()
 
     if hasattr(app.state, "store") and app.state.store is not None:
         await app.state.store.close()
@@ -249,6 +272,7 @@ def create_app(
             "service": "mailsquish-api",
             "demo_mode": cfg.demo_mode,
             "store_type": store_type,
+            "embedded_worker": bool(cfg.run_embedded_worker),
         }
         if cfg.neon_branch:
             payload["neon_branch"] = cfg.neon_branch
@@ -579,6 +603,39 @@ def create_app(
             "renewed_user_ids": renewed_ids,
             "failed": failed,
         }
+
+    @application.post("/internal/cron/drain-queue")
+    async def drain_queue(
+        request: Request,
+        max_jobs: int = Query(default=25, ge=1, le=100),
+        x_cron_secret: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        """Drain up to ``max_jobs`` pending jobs on demand (useful on free-tier hosts)."""
+        cfg = _get_settings(request)
+        if not cfg.demo_mode and cfg.cron_secret:
+            if x_cron_secret != cfg.cron_secret:
+                raise HTTPException(status_code=403, detail="Invalid cron secret")
+
+        store = _get_store(request)
+        router = _get_router(request)
+        notifier = getattr(request.app.state, "telegram_notifier", None)
+        factory = getattr(request.app.state, "gmail_client_factory", GmailClient)
+
+        worker = TriageWorker(
+            store=store,
+            llm_router=router,
+            settings=cfg,
+            telegram_notifier=notifier,
+            gmail_client_factory=factory,
+        )
+        processed = 0
+        for _ in range(max_jobs):
+            result = await worker.process_one()
+            if result is None:
+                break
+            processed += 1
+
+        return {"drained": processed}
 
     # =========================================================================
     # Authenticated Multi-Tenant Dashboard & Simulator APIs (/api/*)

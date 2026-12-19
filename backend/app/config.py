@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     telegram_default_chat_id: str = ""
 
     # Worker tuning
+    run_embedded_worker: bool = False
     worker_concurrency: int = 4
     worker_poll_interval_seconds: float = 0.25
     worker_max_attempts: int = 5
