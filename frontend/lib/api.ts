@@ -15,11 +15,13 @@ const API_BASE =
 async function getBearerHeader(): Promise<Record<string, string>> {
   if (typeof window === "undefined") return {};
   try {
+    const session = await authClient.getSession();
+    if (!session?.data?.user) return {};
     const res = await authClient.token();
     const token = res?.data?.token;
     if (token) return { Authorization: `Bearer ${token}` };
   } catch {
-    // No active Neon Auth session (e.g., local DEMO_MODE sandbox)
+    // No active Neon Auth session
   }
   return {};
 }

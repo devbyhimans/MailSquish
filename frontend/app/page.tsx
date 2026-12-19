@@ -17,6 +17,7 @@ import { DigestWizardView } from "@/components/views/DigestWizardView";
 import { AuthPanel } from "@/components/views/AuthPanel";
 import { JellyToggle, SquishBadge } from "@/components/jelly";
 import { api } from "@/lib/api";
+import { authClient } from "@/lib/auth/client";
 import type {
   OverviewStats,
   RuleAction,
@@ -57,6 +58,7 @@ export default function HomePage() {
   const [tab, setTab] = useState<TabId>("overview");
   const [autoPoll, setAutoPoll] = useState(true);
   const [apiOnline, setApiOnline] = useState(true);
+  const [isSignedIn, setIsSignedIn] = useState<boolean | null>(null);
   const [overview, setOverview] = useState<OverviewStats>(EMPTY_OVERVIEW);
   const [rules, setRules] = useState<SenderRule[]>([]);
   const [interests, setInterests] = useState(
@@ -65,6 +67,12 @@ export default function HomePage() {
 
   const loadAll = useCallback(async () => {
     try {
+      const session = await authClient.getSession();
+      const signedIn = Boolean(session?.data?.user);
+      setIsSignedIn(signedIn);
+      if (!signedIn) {
+        return;
+      }
       const [ov, rl, intr] = await Promise.all([
         api.getOverview(),
         api.listRules(),
@@ -156,8 +164,15 @@ export default function HomePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <SquishBadge tone={apiOnline ? "mint" : "mango"} pulse>
-            {apiOnline ? "API CONNECTED" : "API OFFLINE (DEMO)"}
+          <SquishBadge
+            tone={isSignedIn === false ? "mango" : apiOnline ? "mint" : "coral"}
+            pulse
+          >
+            {isSignedIn === false
+              ? "SIGN IN REQUIRED"
+              : apiOnline
+                ? "API CONNECTED"
+                : "API OFFLINE"}
           </SquishBadge>
           <JellyToggle
             checked={autoPoll}
