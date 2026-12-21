@@ -1,5 +1,7 @@
 # MailSquish — Deployment Guide (Render + Vercel + Neon + Upstash)
 
+> **Note:** For the complete, up-to-date local and $0 production deployment guide (including Product V2 crons, troubleshooting, and full env var reference), see **[docs/SETUP_GUIDE.md](../docs/SETUP_GUIDE.md)**.
+
 ## 1. Architecture
 - **Frontend (Vercel)**: `/frontend` — Next.js 15.5 (Obsidian Precision UI). Uses FastAPI Google OAuth `HttpOnly` session cookies (`credentials: "include"`).
 - **Backend API (Render)**: `/backend` — FastAPI Docker Web Service (`mailsquish-api`). Handles Google OAuth (`/auth/google`, `/auth/google/callback`, `/auth/me`, `/auth/logout`), Gmail API, Pub/Sub webhook, LLM router, and Telegram webhooks.
