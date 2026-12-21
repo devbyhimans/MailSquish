@@ -24,6 +24,7 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  Select,
   useToast,
   type BadgeVariant,
 } from "@/components/ui";
@@ -622,17 +623,18 @@ export function PrioritiesView({
             className="precision-input md:col-span-2 h-9 rounded-lg px-3 text-xs"
           />
 
-          <select
+          <Select
             value={action}
-            onChange={(e) => setAction(e.target.value as RuleAction)}
-            aria-label="Priority level"
-            className="precision-input md:col-span-2 h-9 rounded-lg px-2.5 text-xs font-medium cursor-pointer"
-          >
-            <option value="super_important">Super Important</option>
-            <option value="keep_inbox">Keep in Inbox</option>
-            <option value="daily_summary">Daily Summary</option>
-            <option value="always_skip">Always Skip</option>
-          </select>
+            onChange={(val) => setAction(val)}
+            ariaLabel="Priority level"
+            className="md:col-span-2"
+            options={[
+              { value: "super_important", label: "Super Important" },
+              { value: "keep_inbox", label: "Keep in Inbox" },
+              { value: "daily_summary", label: "Daily Summary" },
+              { value: "always_skip", label: "Always Skip" },
+            ]}
+          />
 
           <Button
             type="submit"

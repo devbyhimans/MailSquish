@@ -23,6 +23,7 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  Select,
   Switch,
   useToast,
 } from "@/components/ui";
@@ -96,6 +97,15 @@ export function SettingsView({
   const timezoneOptions = TIMEZONES.includes(timezone)
     ? TIMEZONES
     : [timezone, ...TIMEZONES];
+
+  const hourSelectOptions = HOURS.map((h) => ({
+    value: h,
+    label: formatHour(h),
+  }));
+  const timezoneSelectOptions = timezoneOptions.map((tz) => ({
+    value: tz,
+    label: tz.replace(/_/g, " "),
+  }));
 
   const handleQuickSave = async (
     key: string,
@@ -262,37 +272,29 @@ export function SettingsView({
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="space-y-1.5 text-xs">
-                <span className="font-medium text-fg-secondary">
+              <div className="space-y-1.5 text-xs">
+                <span className="block font-medium text-fg-secondary">
                   Send time
                 </span>
-                <select
+                <Select
                   value={digestHour}
-                  onChange={(e) => setDigestHour(Number(e.target.value))}
-                  className="precision-input h-9 w-full rounded-lg px-2.5 text-xs cursor-pointer"
-                >
-                  {HOURS.map((h) => (
-                    <option key={h} value={h}>
-                      {formatHour(h)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setDigestHour}
+                  options={hourSelectOptions}
+                  ariaLabel="Daily Brief send time"
+                />
+              </div>
 
-              <label className="space-y-1.5 text-xs">
-                <span className="font-medium text-fg-secondary">Timezone</span>
-                <select
+              <div className="space-y-1.5 text-xs">
+                <span className="block font-medium text-fg-secondary">
+                  Timezone
+                </span>
+                <Select
                   value={timezone}
-                  onChange={(e) => setTimezone(e.target.value)}
-                  className="precision-input h-9 w-full rounded-lg px-2.5 text-xs cursor-pointer"
-                >
-                  {timezoneOptions.map((tz) => (
-                    <option key={tz} value={tz}>
-                      {tz.replace(/_/g, " ")}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setTimezone}
+                  options={timezoneSelectOptions}
+                  ariaLabel="Timezone"
+                />
+              </div>
             </div>
             <div className="flex justify-end">
               <Button
@@ -339,35 +341,25 @@ export function SettingsView({
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 gap-3">
-              <label className="space-y-1.5 text-xs">
-                <span className="font-medium text-fg-secondary">Start</span>
-                <select
+              <div className="space-y-1.5 text-xs">
+                <span className="block font-medium text-fg-secondary">Start</span>
+                <Select
                   value={quietStart}
-                  onChange={(e) => setQuietStart(Number(e.target.value))}
-                  className="precision-input h-9 w-full rounded-lg px-2.5 text-xs cursor-pointer"
-                >
-                  {HOURS.map((h) => (
-                    <option key={h} value={h}>
-                      {formatHour(h)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setQuietStart}
+                  options={hourSelectOptions}
+                  ariaLabel="Quiet Hours start time"
+                />
+              </div>
 
-              <label className="space-y-1.5 text-xs">
-                <span className="font-medium text-fg-secondary">End</span>
-                <select
+              <div className="space-y-1.5 text-xs">
+                <span className="block font-medium text-fg-secondary">End</span>
+                <Select
                   value={quietEnd}
-                  onChange={(e) => setQuietEnd(Number(e.target.value))}
-                  className="precision-input h-9 w-full rounded-lg px-2.5 text-xs cursor-pointer"
-                >
-                  {HOURS.map((h) => (
-                    <option key={h} value={h}>
-                      {formatHour(h)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setQuietEnd}
+                  options={hourSelectOptions}
+                  ariaLabel="Quiet Hours end time"
+                />
+              </div>
             </div>
             <div className="flex justify-end">
               <Button

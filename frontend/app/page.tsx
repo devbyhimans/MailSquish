@@ -564,9 +564,9 @@ function WorkspaceShell() {
   );
 
   return (
-    <div className="flex min-h-screen bg-canvas text-fg">
-      {/* Desktop Sidebar */}
-      <aside className="sticky top-0 hidden h-screen border-r border-border-hairline bg-surface/95 md:flex md:w-60 md:shrink-0 md:flex-col">
+    <div className="min-h-screen bg-canvas text-fg">
+      {/* Desktop Fixed Full-Height Sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-60 border-r border-border-hairline bg-surface/95 md:flex md:flex-col">
         {renderSidebarContent()}
       </aside>
 
@@ -581,7 +581,7 @@ function WorkspaceShell() {
       </Drawer>
 
       {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-screen min-w-0 flex-1 flex-col md:pl-60">
         {/* Sticky Topbar */}
         <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-border-hairline bg-canvas/80 px-4 backdrop-blur-md md:px-6">
           <div className="flex min-w-0 items-center gap-3">
