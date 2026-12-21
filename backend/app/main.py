@@ -259,6 +259,10 @@ def create_app(
     # Public Health Check
     # =========================================================================
 
+    @application.api_route("/", methods=["GET", "HEAD"])
+    async def root() -> Dict[str, str]:
+        return {"status": "ok", "service": "mailsquish-api", "health": "/health"}
+
     @application.get("/health")
     async def health(request: Request) -> Dict[str, Any]:
         cfg = _get_settings(request)
