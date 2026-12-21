@@ -164,7 +164,7 @@ class InterestsUpdateRequest(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     safe_mode: Optional[bool] = None
-    work_domain: Optional[str] = Field(default=None, max_length=120)
+    work_domain: Optional[str] = Field(default=None, max_length=500)
     category_prefs: Optional[Dict[str, CategoryAction]] = None
     keyword_boosters: Optional[List[str]] = None
     interests_prompt: Optional[str] = Field(default=None, max_length=1500)
@@ -181,10 +181,20 @@ class SettingsUpdateRequest(BaseModel):
     def normalize_domain(cls, value: Any) -> Optional[str]:
         if value is None:
             return None
-        s = str(value).strip().lower().lstrip("@")
-        if "@" in s:
-            s = s.split("@", 1)[1]
-        return s or None
+        if isinstance(value, list):
+            parts = [str(item) for item in value]
+        else:
+            parts = str(value).replace(";", ",").split(",")
+        seen = set()
+        cleaned: List[str] = []
+        for raw in parts:
+            s = raw.strip().lower().lstrip("@")
+            if "@" in s:
+                s = s.split("@", 1)[1].strip()
+            if s and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        return ", ".join(cleaned[:15]) if cleaned else None
 
     @field_validator("keyword_boosters", mode="before")
     @classmethod

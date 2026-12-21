@@ -939,6 +939,22 @@ async def test_17_work_domain_direct_vs_cc(test_settings: Settings, store: InMem
     router = LLMRouter(settings=test_settings, store=store)
 
     # Automated sender on work_domain -> Stage 1 quiet update
+    # Also test multiple comma-separated work/college domains
+    user = await store.update_user_settings(
+        user["id"], {"work_domain": "company.com, nitw.student.co.in"}
+    )
+    college_res = await process_email_pipeline(
+        EmailPayload(
+            gmail_message_id="t17-college-auto",
+            sender="notifications@nitw.student.co.in",
+            subject="Semester schedule posted",
+            headers={"To": "me@company.com"},
+        ),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    assert college_res["bucket"] == "interesting"
+    assert college_res["stage_resolved"] == "stage1"
+
     auto_res = await process_email_pipeline(
         EmailPayload(
             gmail_message_id="t17-auto",

@@ -120,32 +120,52 @@ def _check_keyword_booster(
     return None
 
 
+def _parse_work_domains(raw: Any) -> List[str]:
+    if not raw:
+        return []
+    parts = raw if isinstance(raw, list) else str(raw).replace(";", ",").split(",")
+    domains: List[str] = []
+    seen = set()
+    for item in parts:
+        d = str(item).strip().lower().lstrip("@")
+        if "@" in d:
+            d = d.split("@", 1)[1].strip()
+        if d and d not in seen:
+            seen.add(d)
+            domains.append(d)
+    return domains
+
+
 def _check_work_domain(
     email: EmailPayload,
     user: Dict[str, Any],
 ) -> Optional[Tuple[str, str]]:
-    """Classify sender matching ``user.work_domain``.
+    """Classify sender matching any domain in ``user.work_domain`` (comma-separated).
 
     Returns ``("automated", reason)``, ``("cc_only", reason)``, ``("direct", reason)``, or ``None``.
     """
-    work_domain = str(user.get("work_domain") or "").strip().lower().lstrip("@")
-    if not work_domain:
+    work_domains = _parse_work_domains(user.get("work_domain"))
+    if not work_domains:
         return None
     sender_email, sender_domain = extract_email_and_domain(email.sender)
-    if sender_domain != work_domain and not sender_domain.endswith("." + work_domain):
+    matched_domain = next(
+        (d for d in work_domains if sender_domain == d or sender_domain.endswith("." + d)),
+        None,
+    )
+    if matched_domain is None:
         return None
 
     if any(sender_email.startswith(prefix) for prefix in AUTOMATED_PREFIXES):
-        return ("automated", f"Automated notification from {work_domain}.")
+        return ("automated", f"Automated notification from {matched_domain}.")
 
     h = _headers_lower(email.headers)
     user_email = str(user.get("email") or "").strip().lower()
     to_val = h.get("to", "").lower()
     cc_val = h.get("cc", "").lower()
     if user_email and cc_val and user_email in cc_val and user_email not in to_val:
-        return ("cc_only", f"You were CC'd on a message from {work_domain}.")
+        return ("cc_only", f"You were CC'd on a message from {matched_domain}.")
 
-    return ("direct", f"Direct message from a colleague at {work_domain}.")
+    return ("direct", f"Direct message from a colleague at {matched_domain}.")
 
 
 def _cleaned_gmail_action(user: Dict[str, Any]) -> str:

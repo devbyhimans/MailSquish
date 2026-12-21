@@ -106,6 +106,23 @@ const SUGGESTED_KEYWORDS = [
   "deadline",
 ];
 
+function parseDomainList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.replace(/;/g, ",").split(",")) {
+    let d = part.trim().toLowerCase().replace(/^@/, "");
+    if (d.includes("@")) {
+      d = d.split("@")[1]?.trim() ?? "";
+    }
+    if (d && !seen.has(d)) {
+      seen.add(d);
+      out.push(d);
+    }
+  }
+  return out;
+}
+
 interface PrioritiesViewProps {
   user: AuthUser;
   rules: SenderRule[];
@@ -131,7 +148,10 @@ export function PrioritiesView({
   const [categoryPrefs, setCategoryPrefs] = useState<CategoryPrefs>(
     user.category_prefs
   );
-  const [workDomain, setWorkDomain] = useState(user.work_domain ?? "");
+  const [workDomains, setWorkDomains] = useState<string[]>(() =>
+    parseDomainList(user.work_domain)
+  );
+  const [newDomain, setNewDomain] = useState("");
   const [keywords, setKeywords] = useState<string[]>(
     user.keyword_boosters ?? []
   );
@@ -150,13 +170,33 @@ export function PrioritiesView({
 
   useEffect(() => {
     setCategoryPrefs(user.category_prefs);
-    setWorkDomain(user.work_domain ?? "");
+    setWorkDomains(parseDomainList(user.work_domain));
     setKeywords(user.keyword_boosters ?? []);
     setExtraNotes(user.interests_prompt ?? "");
   }, [user]);
 
   const handleCategoryChange = (key: CategoryKey, mode: CategoryAction) => {
     setCategoryPrefs((prev) => ({ ...prev, [key]: mode }));
+  };
+
+  const handleAddDomain = (raw?: string) => {
+    const incoming = parseDomainList(raw ?? newDomain);
+    if (incoming.length === 0) {
+      setNewDomain("");
+      return;
+    }
+    setWorkDomains((prev) => {
+      const next = [...prev];
+      for (const d of incoming) {
+        if (!next.includes(d)) next.push(d);
+      }
+      return next;
+    });
+    setNewDomain("");
+  };
+
+  const handleRemoveDomain = (domain: string) => {
+    setWorkDomains((prev) => prev.filter((item) => item !== domain));
   };
 
   const handleAddKeyword = (raw?: string) => {
@@ -177,12 +217,30 @@ export function PrioritiesView({
   const handleSavePreferences = async () => {
     setSaving(true);
     try {
+      // Include any domain/keyword still typed in the input box without requiring Enter first
+      const pendingDomains = parseDomainList(newDomain);
+      const mergedDomains = [...workDomains];
+      for (const d of pendingDomains) {
+        if (!mergedDomains.includes(d)) mergedDomains.push(d);
+      }
+      const pendingKw = newKeyword.trim();
+      const mergedKeywords =
+        pendingKw &&
+        !keywords.some((k) => k.toLowerCase() === pendingKw.toLowerCase())
+          ? [...keywords, pendingKw]
+          : keywords;
+
       await onSaveSettings({
         category_prefs: categoryPrefs,
-        work_domain: workDomain.trim().replace(/^@/, "") || null,
-        keyword_boosters: keywords,
+        work_domain:
+          mergedDomains.length > 0 ? mergedDomains.join(", ") : null,
+        keyword_boosters: mergedKeywords,
         interests_prompt: extraNotes.trim(),
       });
+      setWorkDomains(mergedDomains);
+      setNewDomain("");
+      setKeywords(mergedKeywords);
+      setNewKeyword("");
       setSavedState(true);
       push({
         tone: "success",
@@ -341,25 +399,65 @@ export function PrioritiesView({
         <Card>
           <CardHeader>
             <div>
-              <CardTitle>Work or college domain</CardTitle>
+              <CardTitle>Work or college domains</CardTitle>
               <CardDescription>
-                Direct messages from colleagues stay Important. Automated
-                notices and emails where you are only CC&apos;d go quietly into
-                Updates.
+                Add one or more domains. Direct messages from colleagues stay
+                Important; automated notices and emails where you are only
+                CC&apos;d go quietly into Updates.
               </CardDescription>
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
-            <input
-              type="text"
-              value={workDomain}
-              onChange={(e) => setWorkDomain(e.target.value)}
-              placeholder="company.com or university.edu"
-              className="precision-input h-9 w-full rounded-lg px-3 text-xs"
-            />
-            <p className="text-[11px] text-fg-muted">
-              Leave blank if you don&apos;t need special work/college handling.
-            </p>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newDomain}
+                onChange={(e) => setNewDomain(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === ",") {
+                    e.preventDefault();
+                    handleAddDomain();
+                  }
+                }}
+                placeholder="nitw.ac.in, company.com"
+                className="precision-input h-9 flex-1 rounded-lg px-3 text-xs"
+              />
+              <Button
+                variant="secondary"
+                size="md"
+                onClick={() => handleAddDomain()}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add
+              </Button>
+            </div>
+
+            {workDomains.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {workDomains.map((domain) => (
+                  <span
+                    key={domain}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#6366F1]/30 bg-[#6366F1]/10 px-2.5 py-1 text-xs font-medium text-[#4F46E5] dark:text-[#A5B4FC]"
+                  >
+                    @{domain}
+                    <button
+                      type="button"
+                      aria-label={`Remove domain ${domain}`}
+                      onClick={() => handleRemoveDomain(domain)}
+                      className="cursor-pointer opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-fg-muted">
+                Leave empty if you don&apos;t need special work/college
+                handling. You can also paste multiple domains separated by
+                commas.
+              </p>
+            )}
           </CardContent>
         </Card>
 
