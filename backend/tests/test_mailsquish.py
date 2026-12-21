@@ -832,3 +832,36 @@ async def test_15_token_refresh_and_telegram_start(
     after_tg = await store.get_user_by_id(user["id"])
     assert after_tg is not None
     assert after_tg["telegram_chat_id"] == "987654321"
+
+    # Also test 1-click Telegram deep-link token flow (no @ or . in start payload)
+    from urllib.parse import parse_qs, urlparse
+    from app.security import SESSION_COOKIE_NAME, create_session_token
+
+    tok = create_session_token(user["id"], user["email"], cfg)
+    with respx.mock() as mock:
+        mock.get(f"https://api.telegram.org/bot{cfg.telegram_bot_token}/getMe").mock(
+            return_value=httpx.Response(200, json={"ok": True, "result": {"username": "test_ms_bot"}})
+        )
+        mock.post(f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            link_resp = await client.get(
+                "/api/telegram/link-url", cookies={SESSION_COOKIE_NAME: tok}
+            )
+            assert link_resp.status_code == 200
+            deep_url = link_resp.json()["url"]
+            assert deep_url.startswith("https://t.me/test_ms_bot?start=")
+            start_token = parse_qs(urlparse(deep_url).query)["start"][0]
+            assert "@" not in start_token and "." not in start_token
+
+            cb = await client.post(
+                "/webhooks/telegram",
+                json={"update_id": 78, "message": {"chat": {"id": 111222333}, "text": f"/start {start_token}"}},
+            )
+            assert cb.status_code == 200
+            assert cb.json()["linked"] is True
+            assert cb.json()["email"] == "refresh@example.com"
+    reloaded_tg = await store.get_user_by_id(user["id"])
+    assert reloaded_tg is not None
+    assert reloaded_tg["telegram_chat_id"] == "111222333"

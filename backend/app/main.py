@@ -589,20 +589,40 @@ def create_app(
                     "Welcome to MailSquish! To link your inbox alerts, send:\n"
                     "`/start your-email@gmail.com`"
                 )
-                if len(parts) == 2 and "@" in parts[1]:
-                    target_email = parts[1].strip().lower()
-                    target_user = await store.get_user_by_email(target_email)
-                    if target_user:
-                        await store.update_user_telegram_chat_id(target_user["id"], str(chat_id))
-                        linked_email = target_email
-                        reply_text = (
-                            f"Linked! Urgent & interesting alerts for *{target_email}* "
-                            "will now arrive here with feedback buttons."
-                        )
+                if len(parts) == 2:
+                    arg = parts[1].strip()
+                    # Support 1-click Telegram deep-link token first, then email fallback
+                    linked_user_id = await store.consume_telegram_link_token(arg)
+                    if linked_user_id:
+                        target_user = await store.get_user_by_id(linked_user_id)
+                        if target_user:
+                            await store.update_user_telegram_chat_id(target_user["id"], str(chat_id))
+                            linked_email = target_user["email"]
+                            reply_text = (
+                                f"Linked! Urgent & interesting alerts for *{linked_email}* "
+                                "will now arrive here with feedback buttons."
+                            )
+                        else:
+                            reply_text = "Link token expired. Click Link Telegram again in MailSquish."
+                    elif "@" in arg:
+                        target_email = arg.lower()
+                        target_user = await store.get_user_by_email(target_email)
+                        if target_user:
+                            await store.update_user_telegram_chat_id(target_user["id"], str(chat_id))
+                            linked_email = target_email
+                            reply_text = (
+                                f"Linked! Urgent & interesting alerts for *{target_email}* "
+                                "will now arrive here with feedback buttons."
+                            )
+                        else:
+                            reply_text = (
+                                f"No MailSquish account found for `{target_email}`. "
+                                "Sign in at https://mail-squish.vercel.app first, then retry."
+                            )
                     else:
                         reply_text = (
-                            f"No MailSquish account found for `{target_email}`. "
-                            "Sign in at https://mail-squish.vercel.app first, then retry."
+                            "That link token expired or was already used. "
+                            "Click Link Telegram again inside MailSquish → Setup & Account."
                         )
 
                 if cfg.telegram_bot_token:
@@ -916,6 +936,50 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="Rule not found")
         return {"deleted": True}
+
+    @application.get("/api/telegram/link-url")
+    async def get_telegram_link_url(
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """Generate a 1-click Telegram deep-link URL (``https://t.me/<bot>?start=<token>``)."""
+        cfg = _get_settings(request)
+        if not cfg.telegram_bot_token and not cfg.telegram_bot_username:
+            raise HTTPException(
+                status_code=503,
+                detail="Telegram bot is not configured on this deployment.",
+            )
+
+        bot_username = cfg.telegram_bot_username.strip().lstrip("@")
+        if not bot_username:
+            cached_name = getattr(request.app.state, "telegram_bot_username", "")
+            if cached_name:
+                bot_username = cached_name
+            elif cfg.telegram_bot_token:
+                async with httpx.AsyncClient(timeout=8.0) as tc:
+                    resp = await tc.get(
+                        f"https://api.telegram.org/bot{cfg.telegram_bot_token}/getMe"
+                    )
+                    if resp.status_code != 200:
+                        raise HTTPException(
+                            status_code=502,
+                            detail="Unable to fetch Telegram bot username.",
+                        )
+                    bot_username = str(resp.json().get("result", {}).get("username", ""))
+                    request.app.state.telegram_bot_username = bot_username
+
+        if not bot_username:
+            raise HTTPException(status_code=502, detail="Telegram bot username unavailable.")
+
+        store = _get_store(request)
+        token = secrets.token_urlsafe(16)
+        await store.save_telegram_link_token(token=token, user_id=user["id"], ttl_seconds=900)
+        return {
+            "url": f"https://t.me/{bot_username}?start={token}",
+            "bot_username": bot_username,
+            "command": f"/start {user['email']}",
+            "expires_in_seconds": 900,
+        }
 
     @application.get("/api/router/health", response_model=List[ProviderHealth])
     async def router_health(

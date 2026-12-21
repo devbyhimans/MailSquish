@@ -246,14 +246,16 @@ function WorkspaceShell() {
   const fetchDashboardData = useCallback(async (manual = false) => {
     if (manual) setRefreshing(true);
     try {
-      const [ov, rl, intr] = await Promise.all([
+      const [ov, rl, intr, me] = await Promise.all([
         api.getOverview(),
         api.listRules(),
         api.getInterests(),
+        authApi.me(),
       ]);
       setOverview(ov);
       setRules(rl);
       setInterests(intr.interests_prompt);
+      setUser(me);
       setApiOnline(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {

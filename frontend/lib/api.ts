@@ -97,6 +97,13 @@ export const api = {
     }),
   resetRouter: () =>
     apiFetch<{ ok: boolean }>("/api/router/reset", { method: "POST" }),
+  getTelegramLinkUrl: () =>
+    apiFetch<{
+      url: string;
+      bot_username: string;
+      command: string;
+      expires_in_seconds: number;
+    }>("/api/telegram/link-url"),
   simulateEmail: (payload: {
     preset?: SimulatorPreset;
     sender?: string;

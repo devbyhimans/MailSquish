@@ -103,6 +103,7 @@ class InMemoryDemoStore:
         self._redis_locks: Dict[str, float] = {}  # key -> expire_epoch
         self._rules_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
         self._circuits: Dict[str, CircuitRecord] = {}
+        self._tg_link_tokens: Dict[str, Tuple[str, float]] = {}
         self.closed: bool = False
 
     async def close(self) -> None:
@@ -301,6 +302,20 @@ class InMemoryDemoStore:
     async def release_sync_lock(self, user_id: str) -> None:
         async with self._lock:
             self._redis_locks.pop(f"lock:sync:{user_id}", None)
+
+    async def save_telegram_link_token(
+        self, token: str, user_id: str, ttl_seconds: int = 900
+    ) -> None:
+        async with self._lock:
+            self._tg_link_tokens[token] = (user_id, time.monotonic() + ttl_seconds)
+
+    async def consume_telegram_link_token(self, token: str) -> Optional[str]:
+        now = time.monotonic()
+        async with self._lock:
+            entry = self._tg_link_tokens.pop(token, None)
+            if not entry or entry[1] <= now:
+                return None
+            return entry[0]
 
     # -- Sender Rules + Redis Cache --
     async def list_sender_rules(self, user_id: str) -> List[Dict[str, Any]]:
@@ -641,6 +656,7 @@ class PostgresRedisStore:
         self._mem_redis_locks: Dict[str, float] = {}
         self._mem_rules_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
         self._mem_circuits: Dict[str, CircuitRecord] = {}
+        self._mem_tg_link_tokens: Dict[str, Tuple[str, float]] = {}
 
     @classmethod
     async def create(cls, settings: Settings) -> "PostgresRedisStore":
@@ -886,6 +902,29 @@ class PostgresRedisStore:
             return
         async with self._mem_lock:
             self._mem_redis_locks.pop(f"lock:sync:{user_id}", None)
+
+    async def save_telegram_link_token(
+        self, token: str, user_id: str, ttl_seconds: int = 900
+    ) -> None:
+        if self.redis is not None:
+            await self.redis.set(f"tg_link:{token}", user_id, ex=ttl_seconds)
+            return
+        async with self._mem_lock:
+            self._mem_tg_link_tokens[token] = (user_id, time.monotonic() + ttl_seconds)
+
+    async def consume_telegram_link_token(self, token: str) -> Optional[str]:
+        if self.redis is not None:
+            key = f"tg_link:{token}"
+            uid = await self.redis.get(key)
+            if uid:
+                await self.redis.delete(key)
+            return uid
+        now = time.monotonic()
+        async with self._mem_lock:
+            entry = self._mem_tg_link_tokens.pop(token, None)
+            if not entry or entry[1] <= now:
+                return None
+            return entry[0]
 
     # -- Sender Rules + Redis Cache --
     async def list_sender_rules(self, user_id: str) -> List[Dict[str, Any]]:

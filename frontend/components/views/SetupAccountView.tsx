@@ -1,11 +1,12 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import {
   ArrowRight,
   Bot,
   Check,
   Clock,
+  ExternalLink,
   LogOut,
   Mail,
   ShieldCheck,
@@ -20,7 +21,9 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  useToast,
 } from "@/components/ui";
+import { api, authApi } from "@/lib/api";
 import type { AuthUser } from "@/lib/types";
 
 function formatWatchCountdown(expiresAt: string | null): string {
@@ -51,6 +54,34 @@ export function SetupAccountView({
   onOpenSimulator,
   onSignOut,
 }: SetupAccountViewProps) {
+  const { push } = useToast();
+  const [linkingTg, setLinkingTg] = useState(false);
+
+  const handleConnectGoogle = () => {
+    window.location.href = authApi.googleLoginUrl();
+  };
+
+  const handleLinkTelegram = async () => {
+    setLinkingTg(true);
+    try {
+      const data = await api.getTelegramLinkUrl();
+      window.open(data.url, "_blank", "noopener,noreferrer");
+      push({
+        tone: "info",
+        title: `Opened @${data.bot_username}`,
+        description: "Press Start in Telegram to finish linking automatically.",
+      });
+    } catch (err) {
+      push({
+        tone: "error",
+        title: "Could not open Telegram link",
+        description: err instanceof Error ? err.message : "Telegram bot unavailable",
+      });
+    } finally {
+      setLinkingTg(false);
+    }
+  };
+
   const steps = [
     {
       number: 1,
@@ -58,10 +89,12 @@ export function SetupAccountView({
       description:
         "Grant read/modify access via OAuth 2.0 (AES-256-GCM encrypted at rest; never requests delete scope). During private beta, click Advanced → Go to MailSquish if Google displays an unverified app notice.",
       done: user.gmail_connected,
-      badge: user.gmail_connected ? "Connected" : "Pending",
+      badge: user.gmail_connected ? "Connected" : "Action Needed",
       icon: <Mail className="h-4 w-4" />,
-      actionLabel: "Test Pipeline",
-      onAction: onOpenSimulator,
+      actionLabel: user.gmail_connected ? "Test Pipeline" : "Connect Google",
+      onAction: user.gmail_connected ? onOpenSimulator : handleConnectGoogle,
+      external: false,
+      loading: false,
     },
     {
       number: 2,
@@ -69,21 +102,25 @@ export function SetupAccountView({
       description:
         "Write your plain-English priorities and add deterministic VIP / Mute rules cached in Redis for zero-cost Stage 1 triage.",
       done: hasInterests,
-      badge: hasInterests ? "Configured" : "Pending",
+      badge: hasInterests ? "Configured" : "Action Needed",
       icon: <SlidersHorizontal className="h-4 w-4" />,
-      actionLabel: "Edit Interests",
+      actionLabel: hasInterests ? "Edit Interests" : "Set Interests",
       onAction: onOpenBrain,
+      external: false,
+      loading: false,
     },
     {
       number: 3,
       title: "Link Telegram Bot",
       description:
-        "Wire /webhooks/telegram with TELEGRAM_WEBHOOK_SECRET to receive urgent alerts with one-tap Always VIP, Mute Sender, and Wrong Bucket feedback buttons.",
+        "Click Link Telegram to jump straight into @mailsquish_notifications_bot and press Start — urgent alerts will arrive with one-tap Always VIP, Mute Sender, and Wrong Bucket buttons.",
       done: user.telegram_connected,
-      badge: user.telegram_connected ? "Connected" : "Optional",
+      badge: user.telegram_connected ? "Linked" : "Not Linked",
       icon: <Bot className="h-4 w-4" />,
-      actionLabel: undefined,
-      onAction: undefined,
+      actionLabel: user.telegram_connected ? "Open Bot" : "Link Telegram",
+      onAction: handleLinkTelegram,
+      external: true,
+      loading: linkingTg,
     },
   ];
 
@@ -95,7 +132,7 @@ export function SetupAccountView({
           <div>
             <CardTitle>Connection Checklist</CardTitle>
             <CardDescription>
-              Live integration status for your MailSquish workspace.
+              Direct one-click links for every integration in your workspace.
             </CardDescription>
           </div>
           <Badge variant="healthy" dot>
@@ -121,26 +158,33 @@ export function SetupAccountView({
                     <span className="text-fg-muted">{step.icon}</span>
                     {step.title}
                   </div>
-                  <Badge variant={step.done ? "healthy" : "neutral"} mono>
+                  <Badge variant={step.done ? "healthy" : "uncertain"} mono>
                     {step.badge}
                   </Badge>
                 </div>
                 <p className="text-xs leading-relaxed text-fg-secondary">
                   {step.description}
                 </p>
-                {step.actionLabel && step.onAction ? (
-                  <div className="pt-0.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={step.onAction}
-                      className="px-0 text-[#6366F1] dark:text-[#818CF8] hover:bg-transparent hover:text-[#4F46E5] dark:hover:text-[#A5B4FC]"
-                    >
-                      {step.actionLabel}
+                <div className="pt-0.5">
+                  <Button
+                    variant={step.done ? "ghost" : "primary"}
+                    size="sm"
+                    loading={step.loading}
+                    onClick={() => void step.onAction()}
+                    className={
+                      step.done
+                        ? "px-0 text-[#6366F1] dark:text-[#818CF8] hover:bg-transparent hover:text-[#4F46E5] dark:hover:text-[#A5B4FC]"
+                        : ""
+                    }
+                  >
+                    {step.actionLabel}
+                    {step.external ? (
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    ) : (
                       <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                ) : null}
+                    )}
+                  </Button>
+                </div>
               </div>
             </div>
           ))}
@@ -177,34 +221,59 @@ export function SetupAccountView({
           </div>
 
           <div className="grid grid-cols-1 gap-2.5 text-xs">
-            <div className="flex items-center justify-between rounded-lg border border-border-hairline bg-canvas px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border-hairline bg-canvas px-3.5 py-2.5">
               <span className="flex items-center gap-2 text-fg-secondary">
                 <Mail className="h-3.5 w-3.5 text-fg-muted" />
                 Gmail OAuth
               </span>
-              <Badge variant={user.gmail_connected ? "healthy" : "uncertain"} mono>
-                {user.gmail_connected ? "Connected" : "Demo / Unlinked"}
-              </Badge>
+              {user.gmail_connected ? (
+                <Badge variant="healthy" mono>
+                  Connected
+                </Badge>
+              ) : (
+                <Button variant="primary" size="sm" onClick={handleConnectGoogle}>
+                  Connect
+                  <ArrowRight className="h-3 w-3" />
+                </Button>
+              )}
             </div>
 
-            <div className="flex items-center justify-between rounded-lg border border-border-hairline bg-canvas px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border-hairline bg-canvas px-3.5 py-2.5">
               <span className="flex items-center gap-2 text-fg-secondary">
                 <Clock className="h-3.5 w-3.5 text-fg-muted" />
                 Gmail Watch
               </span>
-              <span className="font-mono text-[11px] text-fg tabular-nums">
-                {formatWatchCountdown(user.watch_expires_at)}
-              </span>
+              {user.watch_expires_at ? (
+                <span className="font-mono text-[11px] text-fg tabular-nums">
+                  {formatWatchCountdown(user.watch_expires_at)}
+                </span>
+              ) : (
+                <Button variant="secondary" size="sm" onClick={handleConnectGoogle}>
+                  Reconnect
+                </Button>
+              )}
             </div>
 
-            <div className="flex items-center justify-between rounded-lg border border-border-hairline bg-canvas px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border-hairline bg-canvas px-3.5 py-2.5">
               <span className="flex items-center gap-2 text-fg-secondary">
                 <Bot className="h-3.5 w-3.5 text-fg-muted" />
                 Telegram Alerts
               </span>
-              <Badge variant={user.telegram_connected ? "healthy" : "neutral"} mono>
-                {user.telegram_connected ? "Linked" : "Not Linked"}
-              </Badge>
+              {user.telegram_connected ? (
+                <Badge variant="healthy" mono>
+                  Linked
+                </Badge>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={linkingTg}
+                  onClick={() => void handleLinkTelegram()}
+                >
+                  Link Bot
+                  <ExternalLink className="h-3 w-3" />
+                </Button>
+              )}
             </div>
           </div>
 
