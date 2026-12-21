@@ -546,3 +546,45 @@ Route (app)                                 Size  First Load JS
 - **Tracked-file secret scan** (`gsk_`, `AIza`, `GOCSPX-`, `rediss://`, `postgresql://`, `.env.local`): **`SECRET_SCAN_CLEAN: 0 matches`**
 - **New Daily Brief Cron**: `.github/workflows/daily-digest.yml` (runs hourly `0 * * * *`, posts to `/internal/cron/daily-digest` using `APP_URL` fallback to `https://mailsquish.onrender.com` and `CRON_SECRET`).
 - **Windows / Slim Container Timezone Fix**: Added `tzdata>=2024.1` to `backend/requirements.txt` and graceful `timezone.utc` fallback in `pipeline.py` and `main.py`.
+
+---
+
+## 10. Blurple & Silk Visual Polish (Light Mode Default)
+
+Upgraded `/frontend` only to the **Blurple & Silk** theme (defaulting new visitors to **Light Mode** `#F7F8FC` with ambient lavender/sky washes, pure `#FFFFFF` surfaces, and `#635BFF` Blurple accents) with **Midnight Silk Dark Mode** (`#0B0F1A` canvas, `#0F1424` sidebar, `#131A2E` cards, `#7A73FF` luminous Blurple) on toggle. **Zero files modified in `/backend`, `/infra`, `.github/`, `frontend/lib/api.ts`, or `frontend/lib/types.ts`.**
+
+### Highlights
+- **Default Theme:** Updated `frontend/app/layout.tsx` anti-flash script and `ThemeToggle.tsx` to default to **Light Mode** when `localStorage["mailsquish-theme"]` is unset; removed `PORCELAIN`/`OBSIDIAN` tags.
+- **Brand & Interactive Components:** Blurple-to-violet gradient `LogoMark`, glossy Blurple gradient `Button` (`variant="primary"`), solid Blurple active sidebar pill with smooth `layoutId` spring slide, polished custom `<Select />` popover tokens, and new deterministic `<SenderAvatar />` monogram component (`Priya Nair` → `PN`, `Prize Bot` → `PB`, `Inngest team` → `I`, `Weekly Cloud Digest` → `W`).
+- **Views Upgraded:** Soft emerald Safe Mode banner, 3 KPI cards with `3px` colored top accent bars + pastel icon squares, `2.5px` left row accent stripes (`Important` Rose / `Updates` Blurple), color-coded 6 category icons & 3-way segmented controls in **Priorities**, Blurple chips for domains/keywords, and color-coded Connected Accounts icon squares in **Settings**.
+
+### Verbatim Frontend Verification Output
+```text
+> mailsquish-frontend@1.0.0 lint
+> eslint .
+(0 errors, 0 warnings)
+
+npx tsc --noEmit
+(exit 0)
+
+> mailsquish-frontend@1.0.0 build
+> next build
+
+   ▲ Next.js 15.5.31
+   - Environments: .env.local
+
+ ✓ Compiled successfully in 6.9s
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/6) ...
+ ✓ Generating static pages (6/6)
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                    16.3 kB         164 kB
+├ ○ /_not-found                            994 B         104 kB
+├ ○ /icon.svg                                0 B            0 B
+└ ○ /privacy                             3.59 kB         151 kB
++ First Load JS shared by all             103 kB
+```
+- **Jargon & Tag Audit:** `JARGON_AND_TAG_AUDIT_CLEAN: 0 matches` across `frontend/app/` and `frontend/components/`.
+- **Diff Scope:** Strictly `/frontend` files + `VERIFICATION_REPORT.md`.

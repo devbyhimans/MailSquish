@@ -11,6 +11,7 @@ const config: Config = {
     extend: {
       colors: {
         canvas: "var(--bg-canvas)",
+        sidebar: "var(--bg-sidebar)",
         surface: "var(--bg-surface)",
         elevated: "var(--bg-elevated)",
         "border-hairline": "var(--border-hairline)",
@@ -21,7 +22,7 @@ const config: Config = {
         "cta-bg": "var(--cta-bg)",
         "cta-fg": "var(--cta-fg)",
         "cta-hover": "var(--cta-hover)",
-        accent: "#6366F1",
+        accent: "#635BFF",
         "accent-soft": "#818CF8",
         rose: {
           DEFAULT: "#F43F5E",

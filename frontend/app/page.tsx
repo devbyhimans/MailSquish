@@ -109,7 +109,7 @@ function SignInScreen({
         className="w-full max-w-md space-y-5"
       >
         <div className="flex items-center justify-center gap-2.5">
-          <LogoMark className="h-7 w-7" />
+          <LogoMark className="h-8 w-8" />
           <span className="text-lg font-semibold tracking-[-0.02em] text-fg">
             MailSquish
           </span>
@@ -129,7 +129,7 @@ function SignInScreen({
           <div className="space-y-2.5">
             <a
               href={authApi.googleLoginUrl()}
-              className="inline-flex h-10 w-full items-center justify-center gap-2.5 rounded-lg bg-cta-bg px-4 text-sm font-medium text-cta-fg transition-all duration-150 hover:bg-cta-hover active:scale-[0.98]"
+              className="inline-flex h-10 w-full items-center justify-center gap-2.5 rounded-lg border border-[#5147F5]/60 bg-gradient-to-b from-[#6C65FF] to-[#5B52F5] px-4 text-sm font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_18px_-4px_rgba(99,91,255,0.45)] transition-all duration-150 hover:from-[#5F58F7] hover:to-[#4D44E8] active:scale-[0.98]"
             >
               <svg
                 aria-hidden="true"
@@ -493,31 +493,23 @@ function WorkspaceShell() {
               key={id}
               type="button"
               onClick={() => handleSelectNav(id)}
-              className={`relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+              className={`relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors duration-150 cursor-pointer ${
                 active
-                  ? "text-fg"
-                  : "text-fg-secondary hover:bg-elevated/60 hover:text-fg"
+                  ? "text-white"
+                  : "text-fg-secondary hover:bg-[#635BFF]/[0.06] hover:text-fg dark:hover:bg-elevated/70"
               }`}
             >
               {active ? (
                 <motion.span
                   layoutId="sidebar-active-bg"
                   transition={{ type: "spring", stiffness: 500, damping: 38 }}
-                  className="absolute inset-0 rounded-lg border border-border-hairline bg-elevated"
-                  aria-hidden="true"
-                />
-              ) : null}
-              {active ? (
-                <motion.span
-                  layoutId="sidebar-active-bar"
-                  transition={{ type: "spring", stiffness: 500, damping: 38 }}
-                  className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-full bg-[#6366F1]"
+                  className="absolute inset-0 rounded-xl bg-gradient-to-r from-[#635BFF] to-[#7A72FF] shadow-[0_6px_16px_-6px_rgba(99,91,255,0.55)]"
                   aria-hidden="true"
                 />
               ) : null}
               <span
                 className={`relative z-10 ${
-                  active ? "text-[#6366F1] dark:text-[#818CF8]" : "text-fg-muted"
+                  active ? "text-white" : "text-fg-muted"
                 }`}
               >
                 {item.icon}
@@ -526,9 +518,18 @@ function WorkspaceShell() {
                 {item.label}
               </span>
               {count !== null && count > 0 ? (
-                <span className="relative z-10 text-[10px] text-fg-muted tabular-nums">
+                <span
+                  className={`relative z-10 text-[10px] tabular-nums ${
+                    active ? "text-white/90" : "text-fg-muted"
+                  }`}
+                >
                   {count}
                 </span>
+              ) : active ? (
+                <span
+                  className="relative z-10 h-1.5 w-1.5 rounded-full bg-white/85"
+                  aria-hidden="true"
+                />
               ) : null}
             </button>
           );
@@ -566,7 +567,7 @@ function WorkspaceShell() {
   return (
     <div className="min-h-screen bg-canvas text-fg">
       {/* Desktop Fixed Full-Height Sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-60 border-r border-border-hairline bg-surface/95 md:flex md:flex-col">
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-60 border-r border-border-hairline bg-sidebar md:flex md:flex-col">
         {renderSidebarContent()}
       </aside>
 

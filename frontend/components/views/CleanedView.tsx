@@ -7,6 +7,7 @@ import {
   Button,
   Card,
   EmptyState,
+  SenderAvatar,
   type BadgeVariant,
 } from "@/components/ui";
 import type { Bucket, ProcessedEmail } from "@/lib/types";
@@ -191,8 +192,9 @@ export function CleanedView({
                   }}
                   className="group flex flex-col sm:flex-row sm:items-center gap-3 px-5 py-3.5 transition-colors hover:bg-elevated/60 focus:bg-elevated/60 focus:outline-none cursor-pointer"
                 >
-                  <div className="w-full sm:w-40 shrink-0">
-                    <div className="truncate text-xs font-medium text-fg">
+                  <div className="flex w-full sm:w-48 shrink-0 items-center gap-3">
+                    <SenderAvatar sender={email.sender} size="sm" />
+                    <div className="min-w-0 truncate text-xs font-medium text-fg">
                       {formatSenderName(email.sender)}
                     </div>
                   </div>

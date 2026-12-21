@@ -103,7 +103,7 @@ export function Select<T extends string | number = string>({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: openUp ? 4 : -4, scale: 0.98 }}
             transition={{ duration: 0.14, ease: "easeOut" }}
-            className={`absolute left-0 right-0 z-50 max-h-60 overflow-y-auto rounded-xl border border-border-hairline bg-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.16)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.55)] ${
+            className={`absolute left-0 right-0 z-50 max-h-60 overflow-y-auto rounded-xl border border-border-hairline bg-surface p-1 shadow-[0_14px_34px_-6px_rgba(15,23,42,0.14),0_4px_12px_-4px_rgba(99,91,255,0.10)] dark:shadow-[0_16px_38px_-6px_rgba(0,0,0,0.65)] ${
               openUp ? "bottom-full mb-1.5" : "top-full mt-1.5"
             }`}
           >
@@ -122,13 +122,13 @@ export function Select<T extends string | number = string>({
                   }}
                   className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                     isSelected
-                      ? "bg-[#6366F1]/12 font-medium text-[#4F46E5] dark:text-[#A5B4FC]"
+                      ? "bg-[#635BFF]/10 font-medium text-[#5147F5] dark:bg-[#7A73FF]/18 dark:text-[#A5B4FC]"
                       : "text-fg hover:bg-elevated"
                   }`}
                 >
                   <span className="truncate">{opt.label}</span>
                   {isSelected ? (
-                    <Check className="h-3.5 w-3.5 shrink-0 text-[#6366F1] dark:text-[#818CF8]" />
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#635BFF] dark:text-[#8E88FF]" />
                   ) : null}
                 </button>
               );

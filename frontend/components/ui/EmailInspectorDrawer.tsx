@@ -12,6 +12,7 @@ import {
 import { Drawer } from "./Drawer";
 import { Badge, type BadgeVariant } from "./Badge";
 import { Button } from "./Button";
+import { SenderAvatar } from "./SenderAvatar";
 import type { Bucket, ProcessedEmail, RuleAction } from "@/lib/types";
 
 const BUCKET_META: Record<Bucket, { label: string; variant: BadgeVariant }> = {
@@ -159,6 +160,21 @@ export function EmailInspectorDrawer({
     >
       {email && meta ? (
         <div className="space-y-5">
+          {/* Sender Strip */}
+          <div className="flex items-center gap-3 rounded-xl border border-border-hairline bg-canvas/70 px-3.5 py-2.5">
+            <SenderAvatar sender={email.sender} />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-fg">
+                {email.sender.includes("<")
+                  ? email.sender.split("<")[0].trim().replace(/^"|"$/g, "")
+                  : email.sender}
+              </p>
+              <p className="truncate text-[11px] text-fg-muted">
+                {extractEmail(email.sender)}
+              </p>
+            </div>
+          </div>
+
           {/* Status Pills */}
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={meta.variant} dot>
@@ -185,7 +201,7 @@ export function EmailInspectorDrawer({
                   className="flex items-start gap-2 text-sm leading-relaxed text-fg"
                 >
                   <span
-                    className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#6366F1]"
+                    className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#635BFF] dark:bg-[#8E88FF]"
                     aria-hidden="true"
                   />
                   <span>{bullet}</span>
@@ -233,14 +249,14 @@ export function EmailInspectorDrawer({
                     onClick={() => void handlePriority(opt.action)}
                     className={`flex flex-col items-start rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-60 ${
                       isSelected
-                        ? "border-[#6366F1]/50 bg-[#6366F1]/10"
+                        ? "border-[#635BFF]/40 bg-[#635BFF]/10"
                         : "border-border-hairline bg-canvas hover:border-border-hover hover:bg-elevated/60"
                     }`}
                   >
                     <span className="flex w-full items-center justify-between text-xs font-medium text-fg">
                       <span>{opt.title}</span>
                       {busyAction === opt.action || isSelected ? (
-                        <Check className="h-3.5 w-3.5 text-[#6366F1]" />
+                        <Check className="h-3.5 w-3.5 text-[#635BFF] dark:text-[#8E88FF]" />
                       ) : null}
                     </span>
                     <span className="mt-0.5 text-[11px] text-fg-muted">
