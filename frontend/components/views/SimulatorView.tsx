@@ -118,19 +118,19 @@ interface SimulatorViewProps {
 
 const TRACE_STAGES = [
   {
-    title: "Ingested & Deduplicated",
+    title: "Ingested",
+    detail: "Accepted into durable ingestion pipeline",
+  },
+  {
+    title: "Deduplicated",
     detail: "email_jobs unique(user_id, gmail_message_id)",
   },
   {
-    title: "Sanitized & Delimited",
-    detail: "HTML & hidden CSS stripped, wrapped in <untrusted_email>",
+    title: "Classified (Stage 1 / 2)",
+    detail: "Deterministic rules or sanitized LLM router",
   },
   {
-    title: "Classified",
-    detail: "Stage 1 deterministic rules or Stage 2 LLM router",
-  },
-  {
-    title: "Gmail Action & Notification",
+    title: "Action Taken",
     detail: "AI/Filtered archive or Inbox + alert dispatch",
   },
 ];

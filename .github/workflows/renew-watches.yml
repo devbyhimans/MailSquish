@@ -12,8 +12,20 @@ jobs:
     steps:
       - name: Wake Render backend
         run: |
-          curl -sf --max-time 60 --retry 3 --retry-delay 10 \
-            "https://mailsquish.onrender.com/health"
+          for i in $(seq 1 10); do
+            CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 30 \
+              "https://mailsquish.onrender.com/health" || echo "000")
+            echo "Attempt $i: HTTP $CODE"
+            if [ "$CODE" = "200" ]; then
+              cat /tmp/health.json
+              echo ""
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Render backend did not return HTTP 200 after 10 attempts"
+          cat /tmp/health.json || true
+          exit 1
 
       - name: Trigger watch renewal cron
         env:

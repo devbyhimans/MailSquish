@@ -9,15 +9,102 @@ via ``messages.modify``.
 from __future__ import annotations
 
 import base64
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from app.config import Settings
 from app.schemas import EmailPayload
+from app.security import decrypt_token_dict, encrypt_token_dict
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 AI_FILTERED_LABEL = "AI/Filtered"
+
+
+async def get_valid_access_token(
+    user: Dict[str, Any],
+    store: Any,
+    settings: Settings,
+    force_refresh: bool = False,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> str:
+    """Decrypt a user's OAuth token bundle and refresh ``access_token`` if expired.
+
+    When refreshed, re-encrypts the updated bundle with AES-256-GCM and persists it
+    back to Postgres so subsequent calls reuse the fresh token.
+    """
+    enc = user.get("oauth_token_enc")
+    if not enc:
+        raise GmailInvalidGrantError("User has no stored OAuth token bundle")
+
+    key = settings.resolved_encryption_key()
+    tokens = decrypt_token_dict(bytes(enc), key)
+    access_token = str(tokens.get("access_token", ""))
+    refresh_token = tokens.get("refresh_token")
+    expires_at = float(tokens.get("expires_at", 0.0) or 0.0)
+    now = time.time()
+
+    # Reuse token if not forced and not expiring within 60 seconds
+    if (
+        not force_refresh
+        and access_token
+        and expires_at > now + 60.0
+    ):
+        return access_token
+
+    if not refresh_token:
+        if access_token and not force_refresh:
+            return access_token
+        raise GmailInvalidGrantError("OAuth access token expired and no refresh_token stored")
+
+    if not settings.google_client_id or not settings.google_client_secret:
+        if access_token and not force_refresh:
+            return access_token
+        raise RuntimeError("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET required to refresh token")
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=10.0)
+    try:
+        resp = await client.post(
+            GOOGLE_TOKEN_URL,
+            data={
+                "client_id": settings.google_client_id,
+                "client_secret": settings.google_client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    if resp.status_code in (400, 401):
+        body = resp.text.lower()
+        if "invalid_grant" in body or "revoked" in body or "expired" in body:
+            raise GmailInvalidGrantError(f"OAuth refresh failed (invalid_grant): {resp.text[:200]}")
+        raise GmailAPIError(resp.status_code, resp.text[:300])
+    if resp.status_code != 200:
+        raise GmailAPIError(resp.status_code, resp.text[:300])
+
+    refreshed = resp.json()
+    new_access_token = str(refreshed.get("access_token", ""))
+    if not new_access_token:
+        raise GmailAPIError(502, "Google refresh response missing access_token")
+
+    expires_in = int(refreshed.get("expires_in", 3600))
+    updated_bundle: Dict[str, Any] = {
+        **tokens,
+        "access_token": new_access_token,
+        "refresh_token": refreshed.get("refresh_token", refresh_token),
+        "expires_at": time.time() + expires_in,
+    }
+    new_enc = encrypt_token_dict(updated_bundle, key)
+    await store.update_user_oauth_token(user["id"], new_enc)
+    user["oauth_token_enc"] = new_enc
+    return new_access_token
 
 
 class GmailInvalidGrantError(Exception):

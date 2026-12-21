@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import secrets
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
@@ -20,7 +21,12 @@ from fastapi.responses import RedirectResponse
 
 from app.config import Settings, get_settings
 from app.db import InMemoryDemoStore, create_store, extract_email_and_domain
-from app.gmail_client import AI_FILTERED_LABEL, GmailClient
+from app.gmail_client import (
+    AI_FILTERED_LABEL,
+    GmailAPIError,
+    GmailClient,
+    get_valid_access_token,
+)
 from app.llm_router import LLMRouter
 from app.schemas import (
     EmailPayload,
@@ -386,7 +392,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="Google profile missing email")
         display_name = str(profile.get("name", "")).strip()
 
-        # Encrypt token bundle with AES-256-GCM before storing in Postgres
+        # Persist token expiry alongside encrypted OAuth token bundle
+        token_bundle["expires_at"] = time.time() + int(token_bundle.get("expires_in", 3600))
         enc_blob = encrypt_token_dict(token_bundle, cfg.resolved_encryption_key())
         user = await store.create_user(
             email=email,
@@ -505,19 +512,33 @@ def create_app(
             if not user.get("oauth_token_enc"):
                 return {"status": "ignored", "reason": "no_oauth_token"}
 
-            tokens = decrypt_token_dict(
-                bytes(user["oauth_token_enc"]),
-                cfg.resolved_encryption_key(),
+            access_token = await get_valid_access_token(
+                user=user, store=store, settings=cfg
             )
             factory = getattr(request.app.state, "gmail_client_factory", GmailClient)
-            gmail_client = factory(tokens["access_token"])
+            gmail_client = factory(access_token)
 
-            message_ids, new_cursor, used_fallback = (
-                await gmail_client.fetch_incremental_message_ids(
-                    start_history_id=user.get("last_history_id"),
-                    fallback_history_id=history_id or None,
+            try:
+                message_ids, new_cursor, used_fallback = (
+                    await gmail_client.fetch_incremental_message_ids(
+                        start_history_id=user.get("last_history_id"),
+                        fallback_history_id=history_id or None,
+                    )
                 )
-            )
+            except GmailAPIError as api_exc:
+                if api_exc.status_code != 401:
+                    raise
+                await gmail_client.aclose()
+                access_token = await get_valid_access_token(
+                    user=user, store=store, settings=cfg, force_refresh=True
+                )
+                gmail_client = factory(access_token)
+                message_ids, new_cursor, used_fallback = (
+                    await gmail_client.fetch_incremental_message_ids(
+                        start_history_id=user.get("last_history_id"),
+                        fallback_history_id=history_id or None,
+                    )
+                )
             inserted = await store.enqueue_batch_and_update_cursor(
                 user_id=user["id"],
                 message_ids=message_ids,
@@ -550,10 +571,55 @@ def create_app(
             if x_telegram_bot_api_secret_token != cfg.telegram_webhook_secret:
                 raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret")
 
+        store = _get_store(request)
+
+        # Handle /start <email> to link a user's Telegram chat ID
+        if payload.message:
+            chat = payload.message.get("chat") or {}
+            chat_id = chat.get("id")
+            text = str(payload.message.get("text") or "").strip()
+            if chat_id is not None and text.startswith("/start"):
+                parts = text.split(None, 1)
+                linked_email: Optional[str] = None
+                reply_text = (
+                    "Welcome to MailSquish! To link your inbox alerts, send:\n"
+                    "`/start your-email@gmail.com`"
+                )
+                if len(parts) == 2 and "@" in parts[1]:
+                    target_email = parts[1].strip().lower()
+                    target_user = await store.get_user_by_email(target_email)
+                    if target_user:
+                        await store.update_user_telegram_chat_id(target_user["id"], str(chat_id))
+                        linked_email = target_email
+                        reply_text = (
+                            f"Linked! Urgent & interesting alerts for *{target_email}* "
+                            "will now arrive here with feedback buttons."
+                        )
+                    else:
+                        reply_text = (
+                            f"No MailSquish account found for `{target_email}`. "
+                            "Sign in at https://mail-squish.vercel.app first, then retry."
+                        )
+
+                if cfg.telegram_bot_token:
+                    try:
+                        async with httpx.AsyncClient(timeout=8.0) as tc:
+                            await tc.post(
+                                f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage",
+                                json={
+                                    "chat_id": str(chat_id),
+                                    "text": reply_text,
+                                    "parse_mode": "Markdown",
+                                },
+                            )
+                    except httpx.HTTPError as exc:
+                        logger.warning("Failed to send Telegram /start reply: %s", exc)
+
+                return {"ok": True, "linked": bool(linked_email), "email": linked_email}
+
         if payload.callback_query is None:
             return {"ok": True, "ignored": True}
 
-        store = _get_store(request)
         return await handle_telegram_callback(payload.callback_query.data, store=store)
 
     # =========================================================================
@@ -581,14 +647,25 @@ def create_app(
                 continue
             gmail_client: Optional[GmailClient] = None
             try:
-                tokens = decrypt_token_dict(
-                    bytes(user["oauth_token_enc"]),
-                    cfg.resolved_encryption_key(),
+                access_token = await get_valid_access_token(
+                    user=user, store=store, settings=cfg
                 )
-                gmail_client = factory(tokens["access_token"])
-                new_hid, new_exp = await gmail_client.renew_watch(
-                    cfg.google_pubsub_topic or "projects/demo/topics/gmail"
-                )
+                gmail_client = factory(access_token)
+                try:
+                    new_hid, new_exp = await gmail_client.renew_watch(
+                        cfg.google_pubsub_topic or "projects/demo/topics/gmail"
+                    )
+                except GmailAPIError as api_exc:
+                    if api_exc.status_code != 401:
+                        raise
+                    await gmail_client.aclose()
+                    access_token = await get_valid_access_token(
+                        user=user, store=store, settings=cfg, force_refresh=True
+                    )
+                    gmail_client = factory(access_token)
+                    new_hid, new_exp = await gmail_client.renew_watch(
+                        cfg.google_pubsub_topic or "projects/demo/topics/gmail"
+                    )
                 await store.update_user_watch_expiry(user["id"], new_exp, new_hid)
                 renewed_ids.append(user["id"])
             except Exception as exc:

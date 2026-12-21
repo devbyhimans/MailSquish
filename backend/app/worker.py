@@ -8,11 +8,15 @@ import random
 from typing import Any, Callable, Dict, Optional
 
 from app.config import Settings
-from app.gmail_client import GmailClient, GmailInvalidGrantError
+from app.gmail_client import (
+    GmailAPIError,
+    GmailClient,
+    GmailInvalidGrantError,
+    get_valid_access_token,
+)
 from app.llm_router import AllProvidersUnavailableError, LLMRouter
 from app.pipeline import process_email_pipeline
 from app.schemas import EmailPayload
-from app.security import decrypt_token_dict
 from app.telegram import TelegramNotifier
 
 logger = logging.getLogger("mailsquish.worker")
@@ -73,12 +77,25 @@ class TriageWorker:
             elif self.message_fetcher is not None:
                 email_payload = await self.message_fetcher(job, user)
             elif user.get("oauth_token_enc"):
-                tokens = decrypt_token_dict(
-                    bytes(user["oauth_token_enc"]),
-                    self.settings.resolved_encryption_key(),
+                access_token = await get_valid_access_token(
+                    user=user, store=self.store, settings=self.settings
                 )
-                gmail_client = self.gmail_client_factory(tokens["access_token"])
-                email_payload = await gmail_client.get_message(job["gmail_message_id"])
+                gmail_client = self.gmail_client_factory(access_token)
+                try:
+                    email_payload = await gmail_client.get_message(job["gmail_message_id"])
+                except GmailAPIError as api_exc:
+                    if api_exc.status_code != 401:
+                        raise
+                    # Token may have expired early — refresh once and retry
+                    await gmail_client.aclose()
+                    access_token = await get_valid_access_token(
+                        user=user,
+                        store=self.store,
+                        settings=self.settings,
+                        force_refresh=True,
+                    )
+                    gmail_client = self.gmail_client_factory(access_token)
+                    email_payload = await gmail_client.get_message(job["gmail_message_id"])
             else:
                 raise RuntimeError(
                     f"Job {job_id} has no payload_json and user has no encrypted OAuth token"

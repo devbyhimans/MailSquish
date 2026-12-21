@@ -75,6 +75,7 @@ class TelegramWebhookPayload(BaseModel):
 
     update_id: Optional[int] = None
     callback_query: Optional[TelegramCallbackQuery] = None
+    message: Optional[Dict[str, Any]] = None
 
 
 class SimulateEmailRequest(BaseModel):

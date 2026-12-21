@@ -767,3 +767,68 @@ async def test_14_logout_invalidates_cookie(
 
         me_after = await client.get("/auth/me")
         assert me_after.status_code == 401
+
+
+# =============================================================================
+# Test 15 — OAuth Auto-Refresh & Telegram /start Linking
+# =============================================================================
+@pytest.mark.asyncio
+async def test_15_token_refresh_and_telegram_start(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Expired access_token auto-refreshes via refresh_token and persists encrypted; /start links Telegram chat_id."""
+    from app.gmail_client import get_valid_access_token
+    from app.security import decrypt_token_dict
+
+    cfg = test_settings.model_copy(
+        update={
+            "google_client_id": "test-client",
+            "google_client_secret": "test-secret",
+            "session_secret": "refresh-test-secret-key-minimum-32-chars!!",
+        }
+    )
+    key = cfg.resolved_encryption_key()
+    enc = encrypt_token_dict(
+        {"access_token": "expired-tok", "refresh_token": "live-ref", "expires_at": 100.0},
+        key,
+    )
+    user = await store.create_user(email="refresh@example.com", oauth_token_enc=enc)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("https://oauth2.googleapis.com/token").mock(
+            return_value=httpx.Response(
+                200, json={"access_token": "fresh-tok-999", "expires_in": 3600}
+            )
+        )
+        fresh = await get_valid_access_token(user=user, store=store, settings=cfg)
+
+    assert fresh == "fresh-tok-999"
+    reloaded = await store.get_user_by_id(user["id"])
+    assert reloaded is not None
+    bundle = decrypt_token_dict(bytes(reloaded["oauth_token_enc"]), key)
+    assert bundle["access_token"] == "fresh-tok-999"
+    assert bundle["refresh_token"] == "live-ref"
+
+    # Test Telegram /start <email> linking
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+    with respx.mock() as mock:
+        mock.post(
+            f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
+        ).mock(return_value=httpx.Response(200, json={"ok": True}))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/webhooks/telegram",
+                json={
+                    "update_id": 77,
+                    "message": {
+                        "chat": {"id": 987654321},
+                        "text": "/start refresh@example.com",
+                    },
+                },
+            )
+    assert resp.status_code == 200
+    assert resp.json()["linked"] is True
+    after_tg = await store.get_user_by_id(user["id"])
+    assert after_tg is not None
+    assert after_tg["telegram_chat_id"] == "987654321"

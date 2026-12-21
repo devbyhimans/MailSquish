@@ -247,6 +247,18 @@ class InMemoryDemoStore:
                 self.users[user_id]["last_history_id"] = str(history_id)
                 self.users[user_id]["updated_at"] = utcnow()
 
+    async def update_user_oauth_token(self, user_id: str, oauth_token_enc: bytes) -> None:
+        async with self._lock:
+            if user_id in self.users:
+                self.users[user_id]["oauth_token_enc"] = oauth_token_enc
+                self.users[user_id]["updated_at"] = utcnow()
+
+    async def update_user_telegram_chat_id(self, user_id: str, chat_id: str) -> None:
+        async with self._lock:
+            if user_id in self.users:
+                self.users[user_id]["telegram_chat_id"] = str(chat_id)
+                self.users[user_id]["updated_at"] = utcnow()
+
     async def update_user_interests(self, user_id: str, interests_prompt: str) -> Dict[str, Any]:
         async with self._lock:
             u = self.users[user_id]
@@ -798,6 +810,22 @@ class PostgresRedisStore:
                 "UPDATE users SET last_history_id = $2, updated_at = NOW() WHERE id = $1::uuid",
                 user_id,
                 str(history_id),
+            )
+
+    async def update_user_oauth_token(self, user_id: str, oauth_token_enc: bytes) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET oauth_token_enc = $2, updated_at = NOW() WHERE id = $1::uuid",
+                user_id,
+                oauth_token_enc,
+            )
+
+    async def update_user_telegram_chat_id(self, user_id: str, chat_id: str) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET telegram_chat_id = $2, updated_at = NOW() WHERE id = $1::uuid",
+                user_id,
+                str(chat_id),
             )
 
     async def update_user_interests(self, user_id: str, interests_prompt: str) -> Dict[str, Any]:
