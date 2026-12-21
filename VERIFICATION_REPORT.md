@@ -475,3 +475,74 @@ AUTH_ME: HTTP 200 email=demo@mailsquish.local
 - **Tracked `.env*` files**: `0`
 - **Tracked secret matches** (`gsk_`, `AIza`, `GOCSPX-`, non-placeholder `postgresql://`, `rediss://`, `NEON_AUTH_COOKIE_SECRET`): **`0` matches**
 - **Pushed Branch**: `feat/obsidian-oauth` (kept off `main` intentionally so live Render/Vercel production does not redeploy before `SESSION_SECRET`, `FRONTEND_URL`, `COOKIE_SECURE`, and `COOKIE_SAMESITE` are added on Render).
+
+---
+
+## 9. Consumer Product V2 Verification
+
+Upgraded **MailSquish** from a technical demo into a calm, consumer-ready product across database, backend triage engine, Telegram alerts/Daily Brief, and a 4-tab jargon-free **Obsidian Precision** frontend — without dropping any live Neon Postgres data or weakening any distributed systems or security guarantees.
+
+### 9.1 Strictly Additive Migration (`backend/migrations/002_product_v2.sql`)
+- Updated `PostgresRedisStore.run_migrations()` in `backend/app/db.py` to execute all `backend/migrations/*.sql` files in sorted order (`001_init.sql`, then `002_product_v2.sql`).
+- Applied idempotently **twice** against live Neon Postgres (`DATABASE_URL_UNPOOLED`) — zero drops, zero data loss:
+```text
+TABLES: ['email_jobs', 'processed_emails', 'sender_rules', 'users']
+USER_V2_COLS_PRESENT: ['category_prefs', 'digest_enabled', 'digest_hour', 'keyword_boosters', 'last_digest_sent_at', 'paused_until', 'quiet_end_hour', 'quiet_hours_enabled', 'quiet_start_hour', 'safe_mode', 'user_timezone', 'work_domain']
+USER_V2_COLS_MISSING: []
+PROCESSED_V2_COLS_MISSING: []
+SENDER_RULES_BY_ACTION: [('always_skip', 2), ('super_important', 1)]
+ROW_COUNT users: 4
+ROW_COUNT sender_rules: 3
+ROW_COUNT email_jobs: 12
+ROW_COUNT processed_emails: 12
+MIGRATION_002_IDEMPOTENT_OK
+```
+
+### 9.2 Backend `pytest -v` Output (21 Tests)
+```text
+tests/test_mailsquish.py::test_01_pubsub_idempotency PASSED              [  4%]
+tests/test_mailsquish.py::test_02_skip_locked_concurrency PASSED         [  9%]
+tests/test_mailsquish.py::test_03_stale_history_cursor_recovery PASSED   [ 14%]
+tests/test_mailsquish.py::test_04_stage1_deterministic_filter PASSED     [ 19%]
+tests/test_mailsquish.py::test_05_prompt_injection_sanitization_and_invalid_json PASSED [ 23%]
+tests/test_mailsquish.py::test_06_circuit_breaker_failover PASSED        [ 28%]
+tests/test_mailsquish.py::test_07_all_providers_down_backoff_and_dlq PASSED [ 33%]
+tests/test_mailsquish.py::test_08_token_encryption_security PASSED       [ 38%]
+tests/test_mailsquish.py::test_09_telegram_feedback_loop PASSED          [ 42%]
+tests/test_mailsquish.py::test_10_watch_renewal_and_safety_guards PASSED [ 47%]
+tests/test_mailsquish.py::test_11_unauthenticated_api_rejected PASSED    [ 52%]
+tests/test_mailsquish.py::test_12_multi_tenant_isolation PASSED          [ 57%]
+tests/test_mailsquish.py::test_13_oauth_state_csrf_and_cookie_flags PASSED [ 61%]
+tests/test_mailsquish.py::test_14_logout_invalidates_cookie PASSED       [ 66%]
+tests/test_mailsquish.py::test_15_token_refresh_and_telegram_start PASSED [ 71%]
+tests/test_mailsquish.py::test_16_four_tier_sender_rules PASSED          [ 76%]
+tests/test_mailsquish.py::test_17_work_domain_direct_vs_cc PASSED        [ 80%]
+tests/test_mailsquish.py::test_18_safe_mode_vs_auto_clean PASSED         [ 85%]
+tests/test_mailsquish.py::test_19_pause_and_quiet_hours PASSED           [ 90%]
+tests/test_mailsquish.py::test_20_daily_digest_rollup_and_thread_stripping PASSED [ 95%]
+tests/test_mailsquish.py::test_21_preview_recent_is_readonly PASSED      [100%]
+======================= 21 passed, 8 warnings in 6.41s ========================
+```
+
+### 9.3 Frontend Verification (`lint`, `tsc`, `build`)
+```text
+> mailsquish-frontend@1.0.0 lint
+> eslint .
+(0 errors, 0 warnings)
+
+npx tsc --noEmit
+(exit 0)
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                    15.2 kB         161 kB
+├ ○ /_not-found                            994 B         104 kB
+├ ○ /icon.svg                                0 B            0 B
+└ ○ /privacy                             3.59 kB         150 kB
++ First Load JS shared by all             103 kB
+```
+
+### 9.4 Jargon & Secret Audits
+- **Frontend jargon audit** (`Rescue to VIP`, `Interest Brain`, `Filtered Digest`, `Circuit Breaker`, `Stage 1`, `DLQ`, `latency_ms`, `Raw JSON`, `watch_expires`, `SimulatorView`, `Prompt Injection` across `frontend/app/` and `frontend/components/`): **`JARGON_AUDIT_CLEAN: 0 matches`**
+- **Tracked-file secret scan** (`gsk_`, `AIza`, `GOCSPX-`, `rediss://`, `postgresql://`, `.env.local`): **`SECRET_SCAN_CLEAN: 0 matches`**
+- **New Daily Brief Cron**: `.github/workflows/daily-digest.yml` (runs hourly `0 * * * *`, posts to `/internal/cron/daily-digest` using `APP_URL` fallback to `https://mailsquish.onrender.com` and `CRON_SECRET`).
+- **Windows / Slim Container Timezone Fix**: Added `tzdata>=2024.1` to `backend/requirements.txt` and graceful `timezone.utc` fallback in `pipeline.py` and `main.py`.

@@ -24,6 +24,10 @@ frontend/node_modules/
 frontend/.next/
 *.tsbuildinfo
 
+# Handover bundle (never commit)
+mailsquish-handover.zip
+PROJECT_CONTEXT.md
+
 # OS / Editor
 .DS_Store
 Thumbs.db

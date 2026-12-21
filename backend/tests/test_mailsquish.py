@@ -485,9 +485,9 @@ async def test_09_telegram_feedback_loop(test_settings: Settings, store: InMemor
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
 
-    # Rule upserted
+    # Rule upserted (legacy 'mute' maps to 4-tier 'always_skip')
     rules = await store.list_sender_rules(user["id"])
-    assert any(r["pattern"] == "promo@annoying.example" and r["action"] == "mute" for r in rules)
+    assert any(r["pattern"] == "promo@annoying.example" and r["action"] == "always_skip" for r in rules)
 
     # Cache invalidated
     assert await store.is_rules_cache_populated(user["id"]) is False
@@ -865,3 +865,363 @@ async def test_15_token_refresh_and_telegram_start(
     reloaded_tg = await store.get_user_by_id(user["id"])
     assert reloaded_tg is not None
     assert reloaded_tg["telegram_chat_id"] == "111222333"
+
+
+# =============================================================================
+# Test 16 — 4-Tier Sender Rules, Legacy Mapping & Normalization
+# =============================================================================
+@pytest.mark.asyncio
+async def test_16_four_tier_sender_rules(test_settings: Settings, store: InMemoryDemoStore):
+    """4-tier priorities work with leading '@' normalization, optional labels, and legacy vip/mute mapping."""
+    user = await store.create_user(email="tiers@example.com")
+    # Legacy actions map cleanly
+    r_vip = await store.upsert_sender_rule(user["id"], "ceo@acme.io", "email", "vip", label="CEO")
+    r_mute = await store.upsert_sender_rule(user["id"], "@spammy.example", "domain", "mute", label="Spam")
+    r_keep = await store.upsert_sender_rule(user["id"], "hr@acme.io", "email", "keep_inbox", label="HR")
+    r_daily = await store.upsert_sender_rule(user["id"], "@updates.io", "domain", "daily_summary", label="Updates")
+
+    assert r_vip["action"] == "super_important"
+    assert r_vip["label"] == "CEO"
+    assert r_mute["action"] == "always_skip"
+    assert r_mute["pattern"] == "spammy.example"
+    assert r_keep["action"] == "keep_inbox"
+    assert r_daily["action"] == "daily_summary"
+
+    class ExplodingRouter(LLMRouter):
+        async def classify(self, system_prompt: str, user_prompt: str):
+            raise AssertionError("LLM must not be called for deterministic 4-tier rules!")
+
+    router = ExplodingRouter(settings=test_settings, store=store)
+
+    res_vip = await process_email_pipeline(
+        EmailPayload(gmail_message_id="t16-1", sender="ceo@acme.io", subject="Board deck"),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    res_keep = await process_email_pipeline(
+        EmailPayload(gmail_message_id="t16-2", sender="hr@acme.io", subject="Holiday calendar"),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    res_daily = await process_email_pipeline(
+        EmailPayload(gmail_message_id="t16-3", sender="digest@updates.io", subject="Release notes"),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    res_skip = await process_email_pipeline(
+        EmailPayload(gmail_message_id="t16-4", sender="ads@spammy.example", subject="Big sale"),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+
+    assert res_vip["bucket"] == "urgent" and res_vip["gmail_action"] == "left_in_inbox"
+    assert res_keep["bucket"] == "interesting" and res_keep["gmail_action"] == "left_in_inbox"
+    assert res_daily["bucket"] == "interesting" and res_daily["included_in_digest"] is False
+    assert res_skip["bucket"] == "useless" and res_skip["gmail_action"] == "labeled_safe_mode"
+
+
+# =============================================================================
+# Test 17 — Work Domain Intelligence (Direct To vs CC-only & Automated)
+# =============================================================================
+@pytest.mark.asyncio
+async def test_17_work_domain_direct_vs_cc(test_settings: Settings, store: InMemoryDemoStore):
+    """Automated/CC-only work domain mail routes quietly; direct To: colleague boosts to urgent."""
+    user = await store.create_user(email="me@company.com")
+    user = await store.update_user_settings(user["id"], {"work_domain": "company.com"})
+
+    rich_json = json.dumps(
+        {
+            "bucket": "interesting",
+            "confidence": 0.85,
+            "summary": "Teammate asked for a quick design review.",
+            "summary_bullets": ["Review PR #42 before Thursday standup."],
+            "action_needed": "Reply requested",
+            "category": "work",
+            "reason": "Direct message from a colleague.",
+        }
+    )
+    router = LLMRouter(settings=test_settings, store=store)
+
+    # Automated sender on work_domain -> Stage 1 quiet update
+    auto_res = await process_email_pipeline(
+        EmailPayload(
+            gmail_message_id="t17-auto",
+            sender="noreply@company.com",
+            subject="Build succeeded",
+            headers={"To": "me@company.com"},
+        ),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    assert auto_res["bucket"] == "interesting"
+    assert auto_res["stage_resolved"] == "stage1"
+
+    # CC-only email from colleague -> Stage 1 quiet update
+    cc_res = await process_email_pipeline(
+        EmailPayload(
+            gmail_message_id="t17-cc",
+            sender="alex@company.com",
+            subject="FYI Roadmap notes",
+            headers={"To": "lead@company.com", "Cc": "me@company.com"},
+        ),
+        user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    assert cc_res["bucket"] == "interesting"
+    assert cc_res["stage_resolved"] == "stage1"
+
+    # Direct To: colleague -> boosted to urgent with rich summary bullets + action_needed
+    with respx.mock() as mock:
+        mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200, json={"choices": [{"message": {"content": rich_json}}]}
+            )
+        )
+        direct_res = await process_email_pipeline(
+            EmailPayload(
+                gmail_message_id="t17-direct",
+                sender="alex@company.com",
+                subject="Need your input on PR #42",
+                body_text="Could you review the API schema before Thursday?",
+                headers={"To": "me@company.com"},
+            ),
+            user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+        )
+    assert direct_res["bucket"] == "urgent"
+    assert direct_res["action_needed"] == "Reply requested"
+    assert len(direct_res["summary_bullets"]) == 1
+
+
+# =============================================================================
+# Test 18 — Safe Mode vs Auto-Clean Gmail Actions (Zero Deletes)
+# =============================================================================
+@pytest.mark.asyncio
+async def test_18_safe_mode_vs_auto_clean(test_settings: Settings, store: InMemoryDemoStore):
+    """safe_mode=True labels MailSquish/Cleaned without removing INBOX; safe_mode=False removes INBOX."""
+    user = await store.create_user(email="safety@example.com")
+    router = LLMRouter(settings=test_settings, store=store)
+    newsletter = EmailPayload(
+        gmail_message_id="t18-safe",
+        sender="news@digest.example",
+        subject="Issue 10",
+        headers={"List-Unsubscribe": "<mailto:u@digest.example>"},
+    )
+
+    recorded_modifies = []
+    with respx.mock() as mock:
+        mock.get("https://gmail.googleapis.com/gmail/v1/users/me/labels").mock(
+            return_value=httpx.Response(200, json={"labels": [{"id": "LBL_CLEAN", "name": "MailSquish/Cleaned"}]})
+        )
+        def capture(request: httpx.Request) -> httpx.Response:
+            recorded_modifies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "ok"})
+        mock.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/t18-safe/modify").mock(side_effect=capture)
+        mock.post("https://gmail.googleapis.com/gmail/v1/users/me/messages/t18-auto/modify").mock(side_effect=capture)
+
+        gmail = GmailClient("tok-123")
+        # Safe mode ON (default)
+        res_safe = await process_email_pipeline(
+            newsletter, user=user, job_id=None, store=store, llm_router=router,
+            settings=test_settings, gmail_client=gmail,
+        )
+        assert res_safe["gmail_action"] == "labeled_safe_mode"
+        assert recorded_modifies[0] == {"addLabelIds": ["LBL_CLEAN"]}
+
+        # Auto-Clean ON (safe_mode=False)
+        user_auto = await store.update_user_settings(user["id"], {"safe_mode": False})
+        newsletter_auto = newsletter.model_copy(update={"gmail_message_id": "t18-auto"})
+        res_auto = await process_email_pipeline(
+            newsletter_auto, user=user_auto, job_id=None, store=store, llm_router=router,
+            settings=test_settings, gmail_client=gmail,
+        )
+        await gmail.aclose()
+
+    assert res_auto["gmail_action"] == "moved_to_cleaned"
+    assert recorded_modifies[1] == {"addLabelIds": ["LBL_CLEAN"], "removeLabelIds": ["INBOX"]}
+
+
+# =============================================================================
+# Test 19 — Pause & Quiet Hours (Midnight Wrap-Around + Super Important Bypass)
+# =============================================================================
+@pytest.mark.asyncio
+async def test_19_pause_and_quiet_hours(test_settings: Settings, store: InMemoryDemoStore):
+    """Paused users get untouched mail; Quiet Hours defers normal alerts while Super Important breaks through."""
+    from app.pipeline import is_in_quiet_hours
+    from app.telegram import TelegramNotifier
+
+    user = await store.create_user(email="quiet@example.com", telegram_chat_id="555000")
+    await store.upsert_sender_rule(user["id"], "mom@family.example", "email", "super_important", label="Mom")
+    router = LLMRouter(settings=test_settings, store=store)
+
+    # Pause user indefinitely
+    paused_user = await store.set_user_pause(user["id"], is_active=False, paused_until=None)
+    paused_res = await process_email_pipeline(
+        EmailPayload(
+            gmail_message_id="t19-paused",
+            sender="ads@promo.example",
+            subject="Flash sale",
+            headers={"List-Unsubscribe": "<mailto:u@promo.example>"},
+        ),
+        user=paused_user, job_id=None, store=store, llm_router=router, settings=test_settings,
+    )
+    assert paused_res["gmail_action"] == "left_in_inbox"
+
+    # Resume + enable Quiet Hours 23:00 -> 08:00 UTC
+    user = await store.set_user_pause(user["id"], is_active=True, paused_until=None)
+    user = await store.update_user_settings(
+        user["id"],
+        {
+            "quiet_hours_enabled": True,
+            "quiet_start_hour": 23,
+            "quiet_end_hour": 8,
+            "user_timezone": "UTC",
+            "keyword_boosters": ["deadline"],
+        },
+    )
+    night_utc = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
+    day_utc = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    assert is_in_quiet_hours(user, now_utc=night_utc) is True
+    assert is_in_quiet_hours(user, now_utc=day_utc) is False
+
+    tg_sent = []
+    notifier = TelegramNotifier(settings=test_settings)
+    with respx.mock() as mock:
+        mock.post(f"https://api.telegram.org/bot{test_settings.telegram_bot_token}/sendMessage").mock(
+            side_effect=lambda req: (tg_sent.append(json.loads(req.content)), httpx.Response(200, json={"ok": True}))[1]
+        )
+        mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({
+                    "bucket": "urgent", "confidence": 0.9,
+                    "summary": "Project deadline updated.", "summary_bullets": ["Submit by Friday."],
+                    "action_needed": "Deadline: Fri", "category": "work", "reason": "Deadline mentioned."
+                })}}]},
+            )
+        )
+        # Normal urgent email during Quiet Hours -> deferred, 0 Telegram calls
+        deferred = await process_email_pipeline(
+            EmailPayload(gmail_message_id="t19-defer", sender="pm@other.example", subject="New deadline"),
+            user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+            telegram_notifier=notifier, now_utc=night_utc,
+        )
+        assert deferred["deferred_alert"] is True
+        assert len(tg_sent) == 0
+
+        # Super Important sender during Quiet Hours -> breaks through immediately
+        vip_res = await process_email_pipeline(
+            EmailPayload(gmail_message_id="t19-vip", sender="mom@family.example", subject="Call me"),
+            user=user, job_id=None, store=store, llm_router=router, settings=test_settings,
+            telegram_notifier=notifier, now_utc=night_utc,
+        )
+        assert vip_res["deferred_alert"] is False
+        assert len(tg_sent) == 1
+        assert "Important Email" in tg_sent[0]["text"]
+        assert "Open in Gmail" in json.dumps(tg_sent[0]["reply_markup"])
+
+
+# =============================================================================
+# Test 20 — Thread Quote Stripping & Daily Brief Cron Rollup
+# =============================================================================
+@pytest.mark.asyncio
+async def test_20_daily_digest_rollup_and_thread_stripping(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Quoted replies are stripped before truncation; daily-digest rolls up updates + cleaned count."""
+    from app.sanitizer import strip_quoted_replies_with_flag
+
+    threaded = (
+        '<p>Looks great, let us ship at 4 PM today.</p>'
+        '<div class="gmail_quote"><blockquote>Old message from last week that should be stripped</blockquote></div>'
+    )
+    cleaned_html, is_reply = strip_quoted_replies_with_flag(threaded)
+    assert is_reply is True
+    assert "ship at 4 PM" in cleaned_html
+    assert "Old message from last week" not in cleaned_html
+
+    plain_reply = "Yes confirmed!\n\nOn Mon, Dec 21, 2026 at 10:00 AM Alice wrote:\n> Previous old note"
+    cleaned_plain, is_plain_reply = strip_quoted_replies_with_flag(plain_reply)
+    assert is_plain_reply is True
+    assert "Yes confirmed" in cleaned_plain
+    assert "Previous old note" not in cleaned_plain
+
+    now_utc = datetime.now(timezone.utc)
+    user = await store.create_user(email="brief@example.com", telegram_chat_id="777888")
+    user = await store.update_user_settings(
+        user["id"], {"user_timezone": "UTC", "digest_hour": now_utc.hour, "digest_enabled": True}
+    )
+    await store.save_processed_email({
+        "user_id": user["id"], "gmail_message_id": "d-1",
+        "sender": "Team <team@acme.io>", "subject": "Weekly update",
+        "stage_resolved": "stage2", "bucket": "interesting", "confidence": 0.9,
+        "summary": "All milestones are on track.", "summary_bullets": ["Release ships Friday."],
+        "reason": "Routine update.", "included_in_digest": False,
+    })
+    await store.save_processed_email({
+        "user_id": user["id"], "gmail_message_id": "d-2",
+        "sender": "Promo <ads@store.example>", "subject": "Sale",
+        "stage_resolved": "stage1", "bucket": "useless", "confidence": 0.97,
+        "summary": "Sale email", "reason": "Newsletter.", "included_in_digest": False,
+    })
+
+    from app.telegram import TelegramNotifier
+
+    digest_payloads = []
+    app = create_app(
+        settings_override=test_settings,
+        store_override=store,
+        telegram_notifier_override=TelegramNotifier(settings=test_settings),
+    )
+    app.state.llm_router = LLMRouter(settings=test_settings, store=store)
+    with respx.mock() as mock:
+        mock.post(f"https://api.telegram.org/bot{test_settings.telegram_bot_token}/sendMessage").mock(
+            side_effect=lambda req: (digest_payloads.append(json.loads(req.content)), httpx.Response(200, json={"ok": True}))[1]
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post("/internal/cron/daily-digest")
+            assert resp.status_code == 200
+            assert resp.json()["sent"] == 1
+
+            # Second run within 20h skips user
+            resp2 = await client.post("/internal/cron/daily-digest")
+            assert resp2.status_code == 200
+            assert resp2.json()["sent"] == 0
+
+    assert len(digest_payloads) == 1
+    assert "Your Daily Brief" in digest_payloads[0]["text"]
+    assert "MailSquish/Cleaned" in digest_payloads[0]["text"]
+    rows = await store.list_processed_emails(user["id"])
+    assert all(r["included_in_digest"] is True for r in rows)
+
+
+# =============================================================================
+# Test 21 — Read-Only Preview of Recent 5 Emails
+# =============================================================================
+@pytest.mark.asyncio
+async def test_21_preview_recent_is_readonly(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """POST /api/preview-recent returns 5 preview decisions with zero DB writes or Gmail modifications."""
+    from app.security import SESSION_COOKIE_NAME, create_session_token
+
+    cfg = test_settings.model_copy(
+        update={
+            "demo_mode": True,
+            "groq_api_key": "",
+            "gemini_api_key": "",
+            "cloudflare_account_id": "",
+            "cloudflare_api_token": "",
+            "session_secret": "preview-test-secret-key-minimum-32-chars!!",
+        }
+    )
+    user = await store.create_user(email="preview@example.com")
+    tok = create_session_token(user["id"], user["email"], cfg)
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/api/preview-recent", cookies={SESSION_COOKIE_NAME: tok}
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["source"] == "sample"
+    assert len(data["items"]) == 5
+    # Verify strictly read-only: zero jobs, zero processed emails saved
+    assert await store.list_jobs(user_id=user["id"]) == []
+    assert await store.list_processed_emails(user["id"]) == []

@@ -1,18 +1,52 @@
 "use client";
 
 import React, { useState } from "react";
-import { Archive, Ban, Clock, Cpu, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  Archive,
+  Check,
+  ExternalLink,
+  Inbox,
+  Sparkles,
+  UserCheck,
+} from "lucide-react";
 import { Drawer } from "./Drawer";
 import { Badge, type BadgeVariant } from "./Badge";
 import { Button } from "./Button";
-import type { Bucket, ProcessedEmail } from "@/lib/types";
+import type { Bucket, ProcessedEmail, RuleAction } from "@/lib/types";
 
-const BUCKET_BADGE: Record<Bucket, { label: string; variant: BadgeVariant }> = {
-  urgent: { label: "Urgent", variant: "urgent" },
-  interesting: { label: "Interesting", variant: "interesting" },
-  useless: { label: "Filtered", variant: "neutral" },
-  uncertain: { label: "Uncertain", variant: "uncertain" },
+const BUCKET_META: Record<Bucket, { label: string; variant: BadgeVariant }> = {
+  urgent: { label: "Important", variant: "urgent" },
+  interesting: { label: "Updates", variant: "interesting" },
+  useless: { label: "Skipped", variant: "neutral" },
+  uncertain: { label: "Needs Review", variant: "uncertain" },
 };
+
+const PRIORITY_OPTIONS: {
+  action: RuleAction;
+  title: string;
+  hint: string;
+}[] = [
+  {
+    action: "super_important",
+    title: "Super Important",
+    hint: "Instant alert, breaks Quiet Hours",
+  },
+  {
+    action: "keep_inbox",
+    title: "Keep in Inbox",
+    hint: "Never moved out of Inbox",
+  },
+  {
+    action: "daily_summary",
+    title: "Daily Summary",
+    hint: "Saved quietly for your Brief",
+  },
+  {
+    action: "always_skip",
+    title: "Always Skip",
+    hint: "Sent to MailSquish/Cleaned",
+  },
+];
 
 function extractEmail(sender: string): string {
   const match = sender.match(/<([^>]+)>/);
@@ -22,71 +56,102 @@ function extractEmail(sender: string): string {
 export interface EmailInspectorDrawerProps {
   email: ProcessedEmail | null;
   onClose: () => void;
-  onRescue: (processedId: string) => Promise<void>;
-  onMuteSender: (senderEmail: string) => Promise<void>;
+  onMoveEmail: (email: ProcessedEmail, destination: "inbox" | "cleaned") => Promise<void>;
+  onSetSenderPriority: (
+    senderEmail: string,
+    action: RuleAction,
+    senderName: string
+  ) => Promise<void>;
 }
 
 export function EmailInspectorDrawer({
   email,
   onClose,
-  onRescue,
-  onMuteSender,
+  onMoveEmail,
+  onSetSenderPriority,
 }: EmailInspectorDrawerProps) {
-  const [busyAction, setBusyAction] = useState<"rescue" | "mute" | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const handleRescue = async () => {
+  const isInCleaned =
+    email != null &&
+    (email.gmail_action === "moved_to_cleaned" ||
+      email.gmail_action === "labeled_safe_mode" ||
+      email.gmail_action === "archived_ai_filtered" ||
+      email.bucket === "useless");
+
+  const handleMove = async () => {
     if (!email) return;
-    setBusyAction("rescue");
+    const dest = isInCleaned ? "inbox" : "cleaned";
+    setBusyAction("move");
     try {
-      await onRescue(email.id);
+      await onMoveEmail(email, dest);
       onClose();
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleMute = async () => {
+  const handlePriority = async (action: RuleAction) => {
     if (!email) return;
-    setBusyAction("mute");
+    setBusyAction(action);
     try {
-      await onMuteSender(extractEmail(email.sender));
-      onClose();
+      const addr = extractEmail(email.sender);
+      const name = email.sender.includes("<")
+        ? email.sender.split("<")[0].trim()
+        : addr;
+      await onSetSenderPriority(addr, action, name);
     } finally {
       setBusyAction(null);
     }
   };
 
-  const meta = email ? BUCKET_BADGE[email.bucket] : null;
-  const pct = email ? Math.round(email.confidence * 100) : 0;
+  const meta = email ? BUCKET_META[email.bucket] : null;
+  const bullets =
+    email && email.summary_bullets && email.summary_bullets.length > 0
+      ? email.summary_bullets
+      : email
+        ? [email.summary]
+        : [];
+  const gmailUrl = email
+    ? `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(email.gmail_message_id)}`
+    : "#";
 
   return (
     <Drawer
       open={Boolean(email)}
       onClose={onClose}
-      title={email ? email.subject : "Email Inspector"}
+      title={email ? email.subject : "Email details"}
       subtitle={email ? email.sender : undefined}
       footer={
         email ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={busyAction === "mute"}
-              disabled={busyAction !== null}
-              onClick={handleMute}
+            <a
+              href={gmailUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-hairline bg-surface px-3 text-xs font-medium text-fg transition-colors hover:border-border-hover hover:bg-elevated"
             >
-              <Ban className="h-3.5 w-3.5" />
-              Mute Sender
-            </Button>
+              <span>Open in Gmail</span>
+              <ExternalLink className="h-3.5 w-3.5 text-fg-muted" />
+            </a>
             <Button
-              variant="primary"
+              variant={isInCleaned ? "primary" : "secondary"}
               size="sm"
-              loading={busyAction === "rescue"}
+              loading={busyAction === "move"}
               disabled={busyAction !== null}
-              onClick={handleRescue}
+              onClick={() => void handleMove()}
             >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Rescue to VIP
+              {isInCleaned ? (
+                <>
+                  <Inbox className="h-3.5 w-3.5" />
+                  Move to Inbox
+                </>
+              ) : (
+                <>
+                  <Archive className="h-3.5 w-3.5" />
+                  Move to Cleaned
+                </>
+              )}
             </Button>
           </div>
         ) : null
@@ -94,99 +159,96 @@ export function EmailInspectorDrawer({
     >
       {email && meta ? (
         <div className="space-y-5">
-          {/* Status Row */}
+          {/* Status Pills */}
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={meta.variant} dot>
               {meta.label}
             </Badge>
-            <Badge variant="neutral" mono>
-              {email.stage_resolved === "stage1" ? "Stage 1" : "Stage 2"}
-            </Badge>
-            {email.llm_provider ? (
-              <Badge variant="indigo" mono>
-                {email.llm_provider}
-              </Badge>
+            {email.action_needed ? (
+              <Badge variant="uncertain">{email.action_needed}</Badge>
             ) : null}
-            {email.user_override ? (
-              <Badge variant="healthy" mono>
-                override: {email.user_override}
-              </Badge>
+            {email.gmail_action === "labeled_safe_mode" ? (
+              <Badge variant="neutral">Kept in Inbox (Safe Mode)</Badge>
             ) : null}
           </div>
 
-          {/* Confidence Meter */}
-          <div className="rounded-lg border border-border-hairline bg-canvas p-3.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-fg-secondary">Confidence</span>
-              <span className="font-mono font-medium text-fg tabular-nums">
-                {pct}%
-              </span>
-            </div>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-elevated">
-              <div
-                className="h-full rounded-full bg-[#6366F1] transition-all duration-200"
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-          </div>
-
-          {/* AI Summary */}
-          <section className="space-y-1.5">
+          {/* Summary Bullets */}
+          <section className="space-y-2">
             <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-fg-muted">
               <Sparkles className="h-3.5 w-3.5" />
-              Summary
+              Quick Summary
             </div>
-            <p className="text-sm leading-relaxed text-fg">{email.summary}</p>
+            <div className="rounded-lg border border-border-hairline bg-canvas p-3.5 space-y-2">
+              {bullets.map((bullet, idx) => (
+                <p
+                  key={idx}
+                  className="flex items-start gap-2 text-sm leading-relaxed text-fg"
+                >
+                  <span
+                    className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#6366F1]"
+                    aria-hidden="true"
+                  />
+                  <span>{bullet}</span>
+                </p>
+              ))}
+            </div>
           </section>
 
-          {/* Classification Reason */}
+          {/* Plain-English Reason */}
           <section className="space-y-1.5">
             <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
-              Classification Reason
+              Why it was sorted here
             </div>
-            <div className="rounded-lg border border-border-hairline bg-canvas p-3 text-xs leading-relaxed text-fg-secondary">
+            <p className="rounded-lg border border-border-hairline bg-canvas p-3 text-xs leading-relaxed text-fg-secondary">
               {email.reason}
-            </div>
+            </p>
           </section>
 
-          {/* Sanitized Snippet */}
-          <section className="space-y-1.5">
-            <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
-              Sanitized Preview
-            </div>
-            <div className="rounded-lg border border-border-hairline bg-canvas p-3 font-mono text-xs leading-relaxed text-fg-secondary whitespace-pre-wrap break-words">
-              {email.snippet || "No preview text available."}
-            </div>
-          </section>
+          {/* Preview Snippet */}
+          {email.snippet ? (
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
+                Preview
+              </div>
+              <div className="rounded-lg border border-border-hairline bg-canvas p-3 text-xs leading-relaxed text-fg-secondary whitespace-pre-wrap break-words">
+                {email.snippet}
+              </div>
+            </section>
+          ) : null}
 
-          {/* Telemetry Metadata */}
-          <section className="grid grid-cols-2 gap-3 pt-1">
-            <div className="rounded-lg border border-border-hairline bg-canvas p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-                <Clock className="h-3 w-3" />
-                Latency
-              </div>
-              <div className="mt-1 font-mono text-sm font-medium text-fg tabular-nums">
-                {email.latency_ms}ms
-              </div>
+          {/* 4-Option Sender Priority Selector */}
+          <section className="space-y-2 pt-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-fg-muted">
+              <UserCheck className="h-3.5 w-3.5" />
+              How should we treat this sender?
             </div>
-            <div className="rounded-lg border border-border-hairline bg-canvas p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-                <Archive className="h-3 w-3" />
-                Gmail Action
-              </div>
-              <div className="mt-1 truncate font-mono text-xs font-medium text-fg">
-                {email.gmail_action}
-              </div>
-            </div>
-            <div className="col-span-2 rounded-lg border border-border-hairline bg-canvas p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-                <Cpu className="h-3 w-3" />
-                Message ID
-              </div>
-              <div className="mt-1 truncate font-mono text-xs text-fg-secondary">
-                {email.gmail_message_id}
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {PRIORITY_OPTIONS.map((opt) => {
+                const isSelected = email.user_override === opt.action;
+                return (
+                  <button
+                    key={opt.action}
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handlePriority(opt.action)}
+                    className={`flex flex-col items-start rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                      isSelected
+                        ? "border-[#6366F1]/50 bg-[#6366F1]/10"
+                        : "border-border-hairline bg-canvas hover:border-border-hover hover:bg-elevated/60"
+                    }`}
+                  >
+                    <span className="flex w-full items-center justify-between text-xs font-medium text-fg">
+                      <span>{opt.title}</span>
+                      {busyAction === opt.action || isSelected ? (
+                        <Check className="h-3.5 w-3.5 text-[#6366F1]" />
+                      ) : null}
+                    </span>
+                    <span className="mt-0.5 text-[11px] text-fg-muted">
+                      {opt.hint}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </section>
         </div>

@@ -62,6 +62,59 @@ def prepare_asyncpg_dsn(dsn: str) -> Tuple[str, Optional[ssl.SSLContext], bool]:
     return clean_dsn, ssl_arg, is_pooler
 
 
+DEFAULT_CATEGORY_PREFS: Dict[str, str] = {
+    "work": "instant",
+    "jobs": "instant",
+    "banks": "instant",
+    "travel": "instant",
+    "shopping": "daily_summary",
+    "newsletters": "auto_skip",
+}
+
+LEGACY_ACTION_MAP: Dict[str, str] = {
+    "vip": "super_important",
+    "mute": "always_skip",
+}
+
+VALID_RULE_ACTIONS = ("super_important", "keep_inbox", "daily_summary", "always_skip")
+
+
+def normalize_rule_action(action: str) -> str:
+    """Normalize legacy ('vip'/'mute') or 4-tier actions to canonical Product V2 values."""
+    cleaned = str(action or "").strip().lower()
+    mapped = LEGACY_ACTION_MAP.get(cleaned, cleaned)
+    if mapped not in VALID_RULE_ACTIONS:
+        raise ValueError(f"Invalid rule action: {action}")
+    return mapped
+
+
+def normalize_rule_pattern(pattern: str, pattern_type: str = "email") -> str:
+    """Lowercase and trim a sender rule pattern; strip leading '@' for domain rules."""
+    norm = str(pattern or "").strip().lower()
+    if pattern_type == "domain":
+        norm = norm.lstrip("@")
+        if "@" in norm:
+            norm = norm.split("@", 1)[1]
+    return norm
+
+
+def _default_user_v2_fields() -> Dict[str, Any]:
+    return {
+        "safe_mode": True,
+        "paused_until": None,
+        "work_domain": None,
+        "category_prefs": dict(DEFAULT_CATEGORY_PREFS),
+        "keyword_boosters": [],
+        "digest_enabled": True,
+        "digest_hour": 19,
+        "user_timezone": "Asia/Kolkata",
+        "quiet_hours_enabled": False,
+        "quiet_start_hour": 23,
+        "quiet_end_hour": 8,
+        "last_digest_sent_at": None,
+    }
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -128,15 +181,16 @@ class InMemoryDemoStore:
                 ),
                 "telegram_chat_id": "demo-chat",
                 "is_active": True,
+                **_default_user_v2_fields(),
                 "created_at": now,
                 "updated_at": now,
             }
             self.users[uid] = user
             self.users_by_email[email] = uid
-            # Seed starter rules so Stage 1 is immediately visible
-            for pattern, ptype, action in [
-                ("alerts@yourbank.example", "email", "vip"),
-                ("deals-noreply@shopspam.example", "domain", "mute"),
+            # Seed starter rules so priority matching is immediately visible
+            for pattern, ptype, action, label in [
+                ("alerts@yourbank.example", "email", "super_important", "My Bank"),
+                ("deals-noreply@shopspam.example", "domain", "always_skip", "Promo Noise"),
             ]:
                 key = f"{uid}:{pattern}"
                 self.sender_rules[key] = {
@@ -145,6 +199,7 @@ class InMemoryDemoStore:
                     "pattern": pattern,
                     "pattern_type": ptype,
                     "action": action,
+                    "label": label,
                     "created_at": now,
                 }
             return dict(user)
@@ -188,6 +243,7 @@ class InMemoryDemoStore:
                 or "Job interviews, bank alerts, OTPs, flight tickets, and urgent personal messages.",
                 "telegram_chat_id": telegram_chat_id,
                 "is_active": True,
+                **_default_user_v2_fields(),
                 "created_at": now,
                 "updated_at": now,
             }
@@ -235,6 +291,7 @@ class InMemoryDemoStore:
                 ),
                 "telegram_chat_id": None,
                 "is_active": True,
+                **_default_user_v2_fields(),
                 "created_at": now,
                 "updated_at": now,
             }
@@ -266,6 +323,60 @@ class InMemoryDemoStore:
             u["interests_prompt"] = interests_prompt
             u["updated_at"] = utcnow()
             return dict(u)
+
+    async def update_user_settings(
+        self, user_id: str, fields: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        allowed = {
+            "safe_mode",
+            "work_domain",
+            "category_prefs",
+            "keyword_boosters",
+            "interests_prompt",
+            "digest_enabled",
+            "digest_hour",
+            "user_timezone",
+            "quiet_hours_enabled",
+            "quiet_start_hour",
+            "quiet_end_hour",
+        }
+        async with self._lock:
+            u = self.users[user_id]
+            for k, v in fields.items():
+                if k in allowed:
+                    u[k] = dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v
+            u["updated_at"] = utcnow()
+            return dict(u)
+
+    async def set_user_pause(
+        self, user_id: str, is_active: bool, paused_until: Optional[datetime]
+    ) -> Dict[str, Any]:
+        async with self._lock:
+            u = self.users[user_id]
+            u["is_active"] = bool(is_active)
+            u["paused_until"] = paused_until
+            u["updated_at"] = utcnow()
+            return dict(u)
+
+    async def get_digest_eligible_users(self) -> List[Dict[str, Any]]:
+        now = utcnow()
+        async with self._lock:
+            return [
+                dict(u)
+                for u in self.users.values()
+                if u.get("is_active")
+                and (u.get("paused_until") is None or u["paused_until"] <= now)
+                and u.get("digest_enabled", True)
+                and bool(u.get("telegram_chat_id"))
+            ]
+
+    async def update_last_digest_sent_at(
+        self, user_id: str, sent_at: Optional[datetime] = None
+    ) -> None:
+        async with self._lock:
+            if user_id in self.users:
+                self.users[user_id]["last_digest_sent_at"] = sent_at or utcnow()
+                self.users[user_id]["updated_at"] = utcnow()
 
     async def get_expiring_watches(self, hours: int = 48) -> List[Dict[str, Any]]:
         cutoff = utcnow() + timedelta(hours=hours)
@@ -345,15 +456,23 @@ class InMemoryDemoStore:
             return bool(cached and cached[1] > now)
 
     async def upsert_sender_rule(
-        self, user_id: str, pattern: str, pattern_type: str, action: str
+        self,
+        user_id: str,
+        pattern: str,
+        pattern_type: str,
+        action: str,
+        label: Optional[str] = None,
     ) -> Dict[str, Any]:
-        norm = pattern.strip().lower()
+        norm_action = normalize_rule_action(action)
+        norm = normalize_rule_pattern(pattern, pattern_type)
         key = f"{user_id}:{norm}"
         async with self._lock:
             existing = self.sender_rules.get(key)
             if existing:
                 existing["pattern_type"] = pattern_type
-                existing["action"] = action
+                existing["action"] = norm_action
+                if label is not None:
+                    existing["label"] = label.strip() or None
                 rule = dict(existing)
             else:
                 rule = {
@@ -361,7 +480,8 @@ class InMemoryDemoStore:
                     "user_id": user_id,
                     "pattern": norm,
                     "pattern_type": pattern_type,
-                    "action": action,
+                    "action": norm_action,
+                    "label": (label.strip() or None) if label is not None else None,
                     "created_at": utcnow(),
                 }
                 self.sender_rules[key] = rule
@@ -522,11 +642,15 @@ class InMemoryDemoStore:
                 "bucket": record["bucket"],
                 "confidence": float(record["confidence"]),
                 "summary": record["summary"],
+                "summary_bullets": list(record.get("summary_bullets") or []),
+                "action_needed": record.get("action_needed"),
                 "reason": record.get("reason", ""),
                 "llm_provider": record.get("llm_provider"),
                 "latency_ms": int(record.get("latency_ms", 0)),
                 "gmail_action": record.get("gmail_action", "left_in_inbox"),
                 "user_override": record.get("user_override"),
+                "included_in_digest": bool(record.get("included_in_digest", False)),
+                "deferred_alert": bool(record.get("deferred_alert", False)),
                 "created_at": utcnow(),
             }
             self.processed_emails[pid] = row
@@ -576,13 +700,61 @@ class InMemoryDemoStore:
                 return None
             row = self.processed_emails[pid]
             row["user_override"] = override
-            if override == "vip":
+            if override in ("vip", "super_important"):
                 row["bucket"] = "urgent"
                 row["gmail_action"] = "rescued_to_vip"
-            elif override == "mute":
+            elif override in ("mute", "always_skip", "skip"):
                 row["bucket"] = "useless"
                 row["gmail_action"] = "archived_ai_filtered"
+            elif override in ("not_important", "not_imp", "keep_inbox", "daily_summary", "wrong"):
+                row["bucket"] = "interesting"
+                if override == "keep_inbox":
+                    row["gmail_action"] = "moved_to_inbox"
             return dict(row)
+
+    async def move_processed_email(
+        self, user_id: str, processed_id: str, destination: str, gmail_action: str
+    ) -> Optional[Dict[str, Any]]:
+        async with self._lock:
+            row = self.processed_emails.get(processed_id)
+            if not row or row["user_id"] != user_id:
+                return None
+            row["gmail_action"] = gmail_action
+            if destination == "inbox":
+                row["user_override"] = "moved_to_inbox"
+                if row["bucket"] == "useless":
+                    row["bucket"] = "interesting"
+            else:
+                row["user_override"] = "moved_to_cleaned"
+                row["bucket"] = "useless"
+            return dict(row)
+
+    async def get_pending_digest_emails(
+        self, user_id: str, since_dt: datetime
+    ) -> List[Dict[str, Any]]:
+        async with self._lock:
+            rows = [
+                dict(r)
+                for r in self.processed_emails.values()
+                if r["user_id"] == user_id
+                and not r.get("included_in_digest", False)
+                and (
+                    r["bucket"] in ("interesting", "useless")
+                    or r.get("deferred_alert", False)
+                )
+                and r["created_at"] >= since_dt
+            ]
+        rows.sort(key=lambda r: r["created_at"], reverse=True)
+        return rows
+
+    async def mark_emails_digested(
+        self, user_id: str, email_ids: List[str]
+    ) -> None:
+        id_set = set(email_ids)
+        async with self._lock:
+            for r in self.processed_emails.values():
+                if r["user_id"] == user_id and r["id"] in id_set:
+                    r["included_in_digest"] = True
 
     # -- Circuit Breaker State (mirrors Redis) --
     async def get_circuit(self, provider: str) -> CircuitRecord:
@@ -708,8 +880,8 @@ class PostgresRedisStore:
             await self.redis.aclose()
 
     async def run_migrations(self) -> None:
-        migration_path = Path(__file__).resolve().parent.parent / "migrations" / "001_init.sql"
-        sql = migration_path.read_text(encoding="utf-8")
+        migrations_dir = Path(__file__).resolve().parent.parent / "migrations"
+        migration_files = sorted(migrations_dir.glob("*.sql"))
         if self.direct_dsn:
             clean_dsn, ssl_ctx, _ = prepare_asyncpg_dsn(self.direct_dsn)
             conn_kwargs: Dict[str, Any] = {"dsn": clean_dsn}
@@ -717,12 +889,18 @@ class PostgresRedisStore:
                 conn_kwargs["ssl"] = ssl_ctx
             conn = await asyncpg.connect(**conn_kwargs)
             try:
-                await conn.execute(sql)
+                for path in migration_files:
+                    sql = path.read_text(encoding="utf-8")
+                    await conn.execute(sql)
+                    logger.info("Applied migration %s", path.name)
             finally:
                 await conn.close()
             return
         async with self.pool.acquire() as conn:
-            await conn.execute(sql)
+            for path in migration_files:
+                sql = path.read_text(encoding="utf-8")
+                await conn.execute(sql)
+                logger.info("Applied migration %s", path.name)
 
     @staticmethod
     def _row_to_dict(row: Optional[asyncpg.Record]) -> Optional[Dict[str, Any]]:
@@ -732,6 +910,18 @@ class PostgresRedisStore:
         for k in ("id", "user_id", "job_id"):
             if k in d and d[k] is not None:
                 d[k] = str(d[k])
+        for json_col in ("category_prefs", "summary_bullets", "payload_json"):
+            if json_col in d and isinstance(d[json_col], str):
+                try:
+                    d[json_col] = json.loads(d[json_col])
+                except Exception:
+                    pass
+        if "keyword_boosters" in d and d["keyword_boosters"] is None:
+            d["keyword_boosters"] = []
+        if "summary_bullets" in d and d["summary_bullets"] is None:
+            d["summary_bullets"] = []
+        if "category_prefs" in d and not isinstance(d["category_prefs"], dict):
+            d["category_prefs"] = dict(DEFAULT_CATEGORY_PREFS)
         return d
 
     async def ensure_demo_user(self, email: str = "demo@mailsquish.local") -> Dict[str, Any]:
@@ -745,8 +935,12 @@ class PostgresRedisStore:
             watch_expires_at=utcnow() + timedelta(days=5),
             telegram_chat_id="demo-chat",
         )
-        await self.upsert_sender_rule(user["id"], "alerts@yourbank.example", "email", "vip")
-        await self.upsert_sender_rule(user["id"], "deals-noreply@shopspam.example", "domain", "mute")
+        await self.upsert_sender_rule(
+            user["id"], "alerts@yourbank.example", "email", "super_important", label="My Bank"
+        )
+        await self.upsert_sender_rule(
+            user["id"], "deals-noreply@shopspam.example", "domain", "always_skip", label="Promo Noise"
+        )
         return user
 
     async def create_user(
@@ -852,6 +1046,91 @@ class PostgresRedisStore:
                 interests_prompt,
             )
         return self._row_to_dict(row)  # type: ignore[return-value]
+
+    async def update_user_settings(
+        self, user_id: str, fields: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        allowed_cols = (
+            "safe_mode",
+            "work_domain",
+            "category_prefs",
+            "keyword_boosters",
+            "interests_prompt",
+            "digest_enabled",
+            "digest_hour",
+            "user_timezone",
+            "quiet_hours_enabled",
+            "quiet_start_hour",
+            "quiet_end_hour",
+        )
+        set_clauses: List[str] = []
+        values: List[Any] = [user_id]
+        idx = 2
+        for col in allowed_cols:
+            if col in fields:
+                val = fields[col]
+                if col == "category_prefs":
+                    set_clauses.append(f"{col} = ${idx}::jsonb")
+                    values.append(json.dumps(val))
+                else:
+                    set_clauses.append(f"{col} = ${idx}")
+                    values.append(val)
+                idx += 1
+        if not set_clauses:
+            existing = await self.get_user_by_id(user_id)
+            return existing  # type: ignore[return-value]
+        set_clauses.append("updated_at = NOW()")
+        query = f"UPDATE users SET {', '.join(set_clauses)} WHERE id = $1::uuid RETURNING *"
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(query, *values)
+        return self._row_to_dict(row)  # type: ignore[return-value]
+
+    async def set_user_pause(
+        self, user_id: str, is_active: bool, paused_until: Optional[datetime]
+    ) -> Dict[str, Any]:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE users
+                SET is_active = $2,
+                    paused_until = $3,
+                    updated_at = NOW()
+                WHERE id = $1::uuid
+                RETURNING *
+                """,
+                user_id,
+                bool(is_active),
+                paused_until,
+            )
+        return self._row_to_dict(row)  # type: ignore[return-value]
+
+    async def get_digest_eligible_users(self) -> List[Dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM users
+                WHERE is_active = TRUE
+                  AND (paused_until IS NULL OR paused_until <= NOW())
+                  AND digest_enabled = TRUE
+                  AND telegram_chat_id IS NOT NULL
+                """
+            )
+        return [self._row_to_dict(r) for r in rows if r]  # type: ignore[misc]
+
+    async def update_last_digest_sent_at(
+        self, user_id: str, sent_at: Optional[datetime] = None
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET last_digest_sent_at = COALESCE($2, NOW()),
+                    updated_at = NOW()
+                WHERE id = $1::uuid
+                """,
+                user_id,
+                sent_at,
+            )
 
     async def get_expiring_watches(self, hours: int = 48) -> List[Dict[str, Any]]:
         async with self.pool.acquire() as conn:
@@ -974,22 +1253,32 @@ class PostgresRedisStore:
             return bool(cached_mem and cached_mem[1] > now)
 
     async def upsert_sender_rule(
-        self, user_id: str, pattern: str, pattern_type: str, action: str
+        self,
+        user_id: str,
+        pattern: str,
+        pattern_type: str,
+        action: str,
+        label: Optional[str] = None,
     ) -> Dict[str, Any]:
+        norm_action = normalize_rule_action(action)
+        norm_pattern = normalize_rule_pattern(pattern, pattern_type)
+        clean_label = (label.strip() or None) if label is not None else None
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                INSERT INTO sender_rules (user_id, pattern, pattern_type, action)
-                VALUES ($1::uuid, $2, $3, $4)
+                INSERT INTO sender_rules (user_id, pattern, pattern_type, action, label)
+                VALUES ($1::uuid, $2, $3, $4, $5)
                 ON CONFLICT (user_id, pattern) DO UPDATE SET
                     pattern_type = EXCLUDED.pattern_type,
-                    action = EXCLUDED.action
+                    action = EXCLUDED.action,
+                    label = COALESCE(EXCLUDED.label, sender_rules.label)
                 RETURNING *
                 """,
                 user_id,
-                pattern.strip().lower(),
+                norm_pattern,
                 pattern_type,
-                action,
+                norm_action,
+                clean_label,
             )
         await self.invalidate_rules_cache(user_id)
         return self._row_to_dict(row)  # type: ignore[return-value]
@@ -1177,12 +1466,14 @@ class PostgresRedisStore:
                 """
                 INSERT INTO processed_emails (
                     user_id, job_id, gmail_message_id, sender, subject, snippet,
-                    stage_resolved, bucket, confidence, summary, reason,
-                    llm_provider, latency_ms, gmail_action, user_override
+                    stage_resolved, bucket, confidence, summary, summary_bullets,
+                    action_needed, reason, llm_provider, latency_ms, gmail_action,
+                    user_override, included_in_digest, deferred_alert
                 ) VALUES (
                     $1::uuid, $2::uuid, $3, $4, $5, $6,
-                    $7, $8, $9, $10, $11,
-                    $12, $13, $14, $15
+                    $7, $8, $9, $10, $11::jsonb,
+                    $12, $13, $14, $15, $16,
+                    $17, $18, $19
                 )
                 ON CONFLICT (user_id, gmail_message_id) DO NOTHING
                 RETURNING *
@@ -1197,11 +1488,15 @@ class PostgresRedisStore:
                 record["bucket"],
                 float(record["confidence"]),
                 record["summary"],
+                json.dumps(list(record.get("summary_bullets") or [])),
+                record.get("action_needed"),
                 record.get("reason", ""),
                 record.get("llm_provider"),
                 int(record.get("latency_ms", 0)),
                 record.get("gmail_action", "left_in_inbox"),
                 record.get("user_override"),
+                bool(record.get("included_in_digest", False)),
+                bool(record.get("deferred_alert", False)),
             )
             if row is None:
                 row = await conn.fetchrow(
@@ -1280,13 +1575,15 @@ class PostgresRedisStore:
                 UPDATE processed_emails
                 SET user_override = $3,
                     bucket = CASE
-                        WHEN $3 = 'vip' THEN 'urgent'
-                        WHEN $3 = 'mute' THEN 'useless'
+                        WHEN $3 IN ('vip', 'super_important') THEN 'urgent'
+                        WHEN $3 IN ('mute', 'always_skip', 'skip') THEN 'useless'
+                        WHEN $3 IN ('not_important', 'not_imp', 'keep_inbox', 'daily_summary', 'wrong') THEN 'interesting'
                         ELSE bucket
                     END,
                     gmail_action = CASE
-                        WHEN $3 = 'vip' THEN 'rescued_to_vip'
-                        WHEN $3 = 'mute' THEN 'archived_ai_filtered'
+                        WHEN $3 IN ('vip', 'super_important') THEN 'rescued_to_vip'
+                        WHEN $3 IN ('mute', 'always_skip', 'skip') THEN 'archived_ai_filtered'
+                        WHEN $3 = 'keep_inbox' THEN 'moved_to_inbox'
                         ELSE gmail_action
                     END
                 WHERE user_id = $1::uuid AND gmail_message_id = $2
@@ -1297,6 +1594,67 @@ class PostgresRedisStore:
                 override,
             )
         return self._row_to_dict(row)
+
+    async def move_processed_email(
+        self, user_id: str, processed_id: str, destination: str, gmail_action: str
+    ) -> Optional[Dict[str, Any]]:
+        new_override = "moved_to_inbox" if destination == "inbox" else "moved_to_cleaned"
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE processed_emails
+                SET gmail_action = $3,
+                    user_override = $4,
+                    bucket = CASE
+                        WHEN $5 = 'inbox' AND bucket = 'useless' THEN 'interesting'
+                        WHEN $5 = 'cleaned' THEN 'useless'
+                        ELSE bucket
+                    END
+                WHERE id = $1::uuid AND user_id = $2::uuid
+                RETURNING *
+                """,
+                processed_id,
+                user_id,
+                gmail_action,
+                new_override,
+                destination,
+            )
+        return self._row_to_dict(row)
+
+    async def get_pending_digest_emails(
+        self, user_id: str, since_dt: datetime
+    ) -> List[Dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM processed_emails
+                WHERE user_id = $1::uuid
+                  AND included_in_digest = FALSE
+                  AND created_at >= $2
+                  AND (bucket IN ('interesting', 'useless') OR deferred_alert = TRUE)
+                ORDER BY created_at DESC
+                """,
+                user_id,
+                since_dt,
+            )
+        return [self._row_to_dict(r) for r in rows if r]  # type: ignore[misc]
+
+    async def mark_emails_digested(
+        self, user_id: str, email_ids: List[str]
+    ) -> None:
+        if not email_ids:
+            return
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE processed_emails
+                SET included_in_digest = TRUE
+                WHERE user_id = $1::uuid
+                  AND id = ANY($2::uuid[])
+                """,
+                user_id,
+                email_ids,
+            )
 
     # -- Redis Circuit Breaker State --
     async def get_circuit(self, provider: str) -> CircuitRecord:

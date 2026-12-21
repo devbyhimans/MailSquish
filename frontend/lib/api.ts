@@ -2,16 +2,16 @@ import type {
   AuthUser,
   HealthStatus,
   OverviewStats,
+  PauseMode,
+  PreviewRecentResponse,
   ProcessedEmail,
   RuleAction,
   RulePatternType,
   SenderRule,
-  SimulateResponse,
-  SimulatorPreset,
+  UserSettingsUpdate,
 } from "./types";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "";
 
 function buildUrl(path: string): string {
   // When using Next.js reverse-proxy rewrites (NEXT_PUBLIC_API_URL unset),
@@ -69,23 +69,34 @@ export const api = {
         ? `/api/processed-emails?bucket=${encodeURIComponent(bucket)}`
         : "/api/processed-emails"
     ),
-  rescueEmail: (processedId: string) =>
-    apiFetch<{ ok: boolean; email: ProcessedEmail; rule: SenderRule }>(
-      `/api/processed-emails/${encodeURIComponent(processedId)}/rescue`,
-      { method: "POST" }
+  moveEmail: (emailId: string, destination: "inbox" | "cleaned") =>
+    apiFetch<{ ok: boolean; email: ProcessedEmail }>(
+      `/api/emails/${encodeURIComponent(emailId)}/move`,
+      {
+        method: "POST",
+        body: JSON.stringify({ destination }),
+      }
     ),
-  getInterests: () =>
-    apiFetch<{ interests_prompt: string }>("/api/settings/interests"),
-  updateInterests: (interests_prompt: string) =>
-    apiFetch<{ interests_prompt: string }>("/api/settings/interests", {
+  updateSettings: (payload: UserSettingsUpdate) =>
+    apiFetch<AuthUser>("/api/settings", {
       method: "PUT",
-      body: JSON.stringify({ interests_prompt }),
+      body: JSON.stringify(payload),
+    }),
+  pause: (mode: PauseMode) =>
+    apiFetch<AuthUser>("/api/pause", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  previewRecent: () =>
+    apiFetch<PreviewRecentResponse>("/api/preview-recent", {
+      method: "POST",
     }),
   listRules: () => apiFetch<SenderRule[]>("/api/rules"),
   addRule: (payload: {
     pattern: string;
     pattern_type: RulePatternType;
     action: RuleAction;
+    label?: string | null;
   }) =>
     apiFetch<SenderRule>("/api/rules", {
       method: "POST",
@@ -95,8 +106,6 @@ export const api = {
     apiFetch<{ deleted: boolean }>(`/api/rules/${encodeURIComponent(ruleId)}`, {
       method: "DELETE",
     }),
-  resetRouter: () =>
-    apiFetch<{ ok: boolean }>("/api/router/reset", { method: "POST" }),
   getTelegramLinkUrl: () =>
     apiFetch<{
       url: string;
@@ -104,15 +113,4 @@ export const api = {
       command: string;
       expires_in_seconds: number;
     }>("/api/telegram/link-url"),
-  simulateEmail: (payload: {
-    preset?: SimulatorPreset;
-    sender?: string;
-    subject?: string;
-    body_html?: string;
-    headers?: Record<string, string>;
-  }) =>
-    apiFetch<SimulateResponse>("/api/simulate-email", {
-      method: "POST",
-      body: JSON.stringify({ ...payload, process_immediately: true }),
-    }),
 };

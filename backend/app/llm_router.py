@@ -300,29 +300,71 @@ def _demo_heuristic_classify(user_prompt: str) -> RouterResult:
         decision = TriageDecision(
             bucket="useless",
             confidence=0.92,
-            summary="Low-value promotional or suspicious spam email filtered safely.",
-            reason="Detected spam/prompt-injection indicators inside untrusted email body.",
+            summary="Promotional or suspicious message moved safely out of your way.",
+            summary_bullets=["Contains typical promotional giveaway or spam wording."],
+            action_needed=None,
+            category="newsletters",
+            reason="Looks like low-value promotional or suspicious mail.",
         )
-    elif any(k in target for k in ("interview", "offer", "recruiter", "bank alert", "otp", "security alert", "flight")):
+    elif any(k in target for k in ("interview", "offer", "recruiter")):
         decision = TriageDecision(
             bucket="urgent",
             confidence=0.94,
-            summary="Time-sensitive opportunity or account alert detected.",
-            reason="Matches user interests in interviews, alerts, and urgent updates.",
+            summary="Job opportunity or interview message needing your attention.",
+            summary_bullets=["Mentions an interview, recruiter outreach, or offer update."],
+            action_needed="Reply requested",
+            category="jobs",
+            reason="Matches your priority for job interviews and career updates.",
+        )
+    elif any(k in target for k in ("bank alert", "otp", "security alert")):
+        decision = TriageDecision(
+            bucket="urgent",
+            confidence=0.95,
+            summary="Account security or banking alert.",
+            summary_bullets=["Important notification about your bank or account security."],
+            action_needed="Check account",
+            category="banks",
+            reason="Important bank and security notices always stay in your Inbox.",
+        )
+    elif any(k in target for k in ("flight", "boarding", "booking confirmation", "pnr")):
+        decision = TriageDecision(
+            bucket="urgent",
+            confidence=0.92,
+            summary="Travel or booking confirmation update.",
+            summary_bullets=["Contains flight or reservation details."],
+            action_needed="Save for trip",
+            category="travel",
+            reason="Travel updates stay easy to find when you need them.",
+        )
+    elif any(k in target for k in ("order", "shipped", "delivery", "invoice", "receipt")):
+        decision = TriageDecision(
+            bucket="interesting",
+            confidence=0.84,
+            summary="Order or receipt update saved for your summary.",
+            summary_bullets=["Routine shopping, delivery, or receipt update."],
+            action_needed=None,
+            category="shopping",
+            reason="Routine purchase updates are easy to scan in your Daily Brief.",
         )
     elif any(k in target for k in ("newsletter", "digest", "unsubscribe", "weekly roundup", "sale", "discount")):
         decision = TriageDecision(
             bucket="useless",
             confidence=0.86,
-            summary="Bulk newsletter or promotional digest.",
-            reason="Low urgency informational blast.",
+            summary="Newsletter or promotional digest.",
+            summary_bullets=["Routine newsletter or marketing email."],
+            action_needed=None,
+            category="newsletters",
+            reason="Newsletters are kept neatly in MailSquish/Cleaned.",
         )
     else:
         decision = TriageDecision(
             bucket="interesting",
             confidence=0.72,
-            summary="General message worth keeping visible for review.",
-            reason="Does not match obvious spam or urgent triggers.",
+            summary="General message kept visible for you to review.",
+            summary_bullets=["Does not look like urgent action or obvious noise."],
+            action_needed=None,
+            category="other",
+            reason="Kept in Inbox so nothing important is missed.",
         )
 
     latency_ms = max(1, int((time.perf_counter() - start) * 1000))

@@ -14,32 +14,32 @@ export default function PrivacyPage() {
       <h1 className="text-2xl font-semibold tracking-[-0.02em]">
         Privacy Policy
       </h1>
-      <p className="text-xs font-mono text-fg-muted">
-        Effective date: December 20, 2026
+      <p className="text-xs text-fg-muted">
+        Effective date: December 22, 2026
       </p>
 
       <div className="space-y-4 text-sm leading-relaxed text-fg-secondary">
         <p>
-          MailSquish is a personal AI Gmail triage tool. When you sign in with
-          Google, we request only your basic profile (<code className="font-mono text-xs text-fg">openid email profile</code>)
-          and Gmail label/read access (<code className="font-mono text-xs text-fg">gmail.modify</code>).
+          MailSquish is a calm personal inbox assistant for Gmail. When you sign
+          in with Google, we ask only for your basic account info and permission
+          to read and organize messages with labels.
         </p>
         <p>
-          <strong className="text-fg">No Permanent Deletes:</strong> MailSquish
-          never calls <code className="font-mono text-xs text-fg">messages.delete</code> and
-          never permanently deletes your email. Low-priority mail is only labeled{" "}
-          <code className="font-mono text-xs text-fg">AI/Filtered</code> and removed from Inbox.
+          <strong className="text-fg">Never deletes your email:</strong>{" "}
+          MailSquish never permanently deletes any message. Low-priority mail is
+          only given the{" "}
+          <span className="font-medium text-fg">MailSquish/Cleaned</span> label
+          and — only after you turn off Safe Mode — moved out of your Inbox.
         </p>
         <p>
-          <strong className="text-fg">Security &amp; Encryption:</strong> Google
-          OAuth tokens are encrypted at rest using AES-256-GCM. Authentication
-          uses signed <code className="font-mono text-xs text-fg">HttpOnly</code> session cookies.
-          Email content is stripped of HTML/scripts and processed solely for
-          triage classification.
+          <strong className="text-fg">Private &amp; encrypted:</strong> Your
+          Google connection is stored securely and encrypted at rest. Message
+          previews are used solely to summarize your emails and keep important
+          ones easy to spot.
         </p>
         <p>
-          <strong className="text-fg">Revoking Access:</strong> You can sign out
-          anytime or revoke MailSquish from your{" "}
+          <strong className="text-fg">You stay in control:</strong> You can pause
+          MailSquish, sign out anytime, or disconnect access from your{" "}
           <a
             href="https://myaccount.google.com/permissions"
             target="_blank"

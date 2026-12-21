@@ -14,9 +14,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "MailSquish — AI Gmail Triage",
+  title: "MailSquish — A calmer Gmail inbox",
   description:
-    "Push-driven, queue-worker AI Gmail triage with circuit-breaking LLM failover and safe label-only archiving.",
+    "Keep important emails front and center, get a quiet Daily Brief, and organize low-priority mail safely without deleting anything.",
 };
 
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("mailsquish-theme");if(t==="light"){document.documentElement.classList.remove("dark");}else{document.documentElement.classList.add("dark");}}catch(e){document.documentElement.classList.add("dark");}})();`;

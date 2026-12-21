@@ -1,33 +1,31 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
+  Archive,
   ArrowRight,
-  Inbox,
-  LayoutDashboard,
+  ChevronDown,
+  Home,
   LogOut,
   Menu,
-  RefreshCw,
-  Settings2,
+  PauseCircle,
+  PlayCircle,
+  Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Terminal,
 } from "lucide-react";
-import { OverviewView } from "@/components/views/OverviewView";
-import { DigestWizardView } from "@/components/views/DigestWizardView";
-import { SimulatorView } from "@/components/views/SimulatorView";
-import { BrainRulesView } from "@/components/views/BrainRulesView";
-import { SetupAccountView } from "@/components/views/SetupAccountView";
+import { HomeView } from "@/components/views/HomeView";
+import { CleanedView } from "@/components/views/CleanedView";
+import { PrioritiesView } from "@/components/views/PrioritiesView";
+import { SettingsView } from "@/components/views/SettingsView";
 import {
-  Badge,
   Button,
   Card,
   Drawer,
   EmailInspectorDrawer,
   LogoMark,
   Skeleton,
-  Switch,
   ThemeToggle,
   ToastProvider,
   useToast,
@@ -36,51 +34,21 @@ import { api, ApiError, authApi } from "@/lib/api";
 import type {
   AuthUser,
   OverviewStats,
+  PauseMode,
   ProcessedEmail,
   RuleAction,
   RulePatternType,
   SenderRule,
-  SimulatorPreset,
+  UserSettingsUpdate,
 } from "@/lib/types";
 
-type NavId = "overview" | "digest" | "simulator" | "brain" | "setup";
+type NavId = "home" | "cleaned" | "priorities" | "settings";
 
 const EMPTY_OVERVIEW: OverviewStats = {
   total_processed: 0,
-  stage1_count: 0,
-  stage2_count: 0,
-  stage1_hit_rate: 0,
   rescued_count: 0,
   filtered_count: 0,
   uncertain_count: 0,
-  pending_jobs: 0,
-  dlq_jobs: 0,
-  providers: [
-    {
-      provider: "groq",
-      model: "env:GROQ_MODEL",
-      state: "CLOSED",
-      consecutive_failures: 0,
-      retry_after_seconds: 0,
-      configured: false,
-    },
-    {
-      provider: "gemini",
-      model: "env:GEMINI_MODEL",
-      state: "CLOSED",
-      consecutive_failures: 0,
-      retry_after_seconds: 0,
-      configured: false,
-    },
-    {
-      provider: "cloudflare",
-      model: "env:CF_MODEL",
-      state: "CLOSED",
-      consecutive_failures: 0,
-      retry_after_seconds: 0,
-      configured: false,
-    },
-  ],
   recent_emails: [],
 };
 
@@ -88,34 +56,36 @@ const NAV_META: Record<
   NavId,
   { label: string; subtitle: string; icon: React.ReactNode }
 > = {
-  overview: {
-    label: "Overview",
-    subtitle: "Live triage telemetry, router health, and recent pipeline activity.",
-    icon: <LayoutDashboard className="h-4 w-4 shrink-0" />,
+  home: {
+    label: "Home",
+    subtitle: "A calm summary of your recent mail.",
+    icon: <Home className="h-4 w-4 shrink-0" />,
   },
-  digest: {
-    label: "Filtered Digest",
-    subtitle: "Searchable audit log of AI/Filtered mail with one-click rescue.",
-    icon: <Inbox className="h-4 w-4 shrink-0" />,
+  cleaned: {
+    label: "Cleaned",
+    subtitle: "Low-priority mail kept safely under MailSquish/Cleaned.",
+    icon: <Archive className="h-4 w-4 shrink-0" />,
   },
-  simulator: {
-    label: "Simulator",
-    subtitle: "Interactive workbench for testing sanitization, Stage 1/2 routing, and JSON output.",
-    icon: <Terminal className="h-4 w-4 shrink-0" />,
-  },
-  brain: {
-    label: "Interest Brain & Rules",
-    subtitle: "Plain-English triage instructions and zero-cost Redis sender rules.",
+  priorities: {
+    label: "Priorities",
+    subtitle: "Decide what reaches you right away and what waits quietly.",
     icon: <SlidersHorizontal className="h-4 w-4 shrink-0" />,
   },
-  setup: {
-    label: "Setup & Account",
-    subtitle: "Connection status, Gmail watch expiry, and session controls.",
-    icon: <Settings2 className="h-4 w-4 shrink-0" />,
+  settings: {
+    label: "Settings",
+    subtitle: "Safe Mode, Daily Brief, Quiet Hours, and connected accounts.",
+    icon: <Settings className="h-4 w-4 shrink-0" />,
   },
 };
 
-const NAV_ORDER: NavId[] = ["overview", "digest", "simulator", "brain", "setup"];
+const NAV_ORDER: NavId[] = ["home", "cleaned", "priorities", "settings"];
+
+function isUserPaused(user: AuthUser | null): boolean {
+  if (!user) return false;
+  if (!user.is_active) return true;
+  if (!user.paused_until) return false;
+  return new Date(user.paused_until).getTime() > Date.now();
+}
 
 function SignInScreen({
   demoMode,
@@ -143,18 +113,16 @@ function SignInScreen({
           <span className="text-lg font-semibold tracking-[-0.02em] text-fg">
             MailSquish
           </span>
-          <span className="rounded border border-border-hairline bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-fg-muted">
-            v2
-          </span>
         </div>
 
         <Card padded className="space-y-5">
           <div className="space-y-1.5 text-center">
             <h1 className="text-lg font-semibold tracking-[-0.02em] text-fg">
-              Sign in with Google
+              A calmer Gmail inbox
             </h1>
-            <p className="text-xs text-fg-secondary">
-              Connect Gmail once for push-driven AI triage and zero-cost rule filtering.
+            <p className="text-xs leading-relaxed text-fg-secondary">
+              Important emails stay front and center, routine updates wait for
+              your Daily Brief, and clutter stays neatly labeled.
             </p>
           </div>
 
@@ -197,24 +165,23 @@ function SignInScreen({
                 loading={enteringDemo}
                 onClick={() => void onDemoLogin()}
               >
-                <Terminal className="h-3.5 w-3.5" />
-                Enter Local Demo
+                Try interactive demo
               </Button>
             ) : null}
           </div>
 
           <p className="border-t border-border-hairline pt-4 text-center text-[11px] leading-relaxed text-fg-muted">
-            Private beta: if Google displays an unverified app notice, click{" "}
+            Private beta: if Google shows an unverified app screen, click{" "}
             <span className="font-medium text-fg-secondary">
               Advanced → Go to MailSquish
-            </span>{" "}
-            to grant inbox triage access. MailSquish never permanently deletes emails.
+            </span>
+            . MailSquish never deletes your emails.
           </p>
         </Card>
 
         <div className="flex items-center justify-center gap-2 text-[11px] text-fg-muted">
           <ShieldCheck className="h-3.5 w-3.5 text-[#10B981]" />
-          <span>Signed HttpOnly session cookies · AES-256-GCM token encryption</span>
+          <span>Safe label-only organization · Never deletes anything</span>
         </div>
       </motion.div>
     </div>
@@ -229,43 +196,36 @@ function WorkspaceShell() {
   const [enteringDemo, setEnteringDemo] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
-  const [activeNav, setActiveNav] = useState<NavId>("overview");
+  const [activeNav, setActiveNav] = useState<NavId>("home");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [autoPoll, setAutoPoll] = useState(true);
+  const [pauseMenuOpen, setPauseMenuOpen] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [apiOnline, setApiOnline] = useState(true);
-  const [storeLabel, setStoreLabel] = useState("Neon Postgres · Redis");
   const [overview, setOverview] = useState<OverviewStats>(EMPTY_OVERVIEW);
   const [rules, setRules] = useState<SenderRule[]>([]);
-  const [interests, setInterests] = useState("");
   const [inspectedEmail, setInspectedEmail] = useState<ProcessedEmail | null>(
     null
   );
 
-  const fetchDashboardData = useCallback(async (manual = false) => {
-    if (manual) setRefreshing(true);
+  const lastFetchRef = useRef<number>(0);
+  const tzSyncedRef = useRef<boolean>(false);
+
+  const fetchDashboardData = useCallback(async () => {
+    lastFetchRef.current = Date.now();
     try {
-      const [ov, rl, intr, me] = await Promise.all([
+      const [ov, rl, me] = await Promise.all([
         api.getOverview(),
         api.listRules(),
-        api.getInterests(),
         authApi.me(),
       ]);
       setOverview(ov);
       setRules(rl);
-      setInterests(intr.interests_prompt);
       setUser(me);
-      setApiOnline(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setUser(null);
-        return;
       }
-      setApiOnline(false);
     } finally {
       setLoading(false);
-      if (manual) setRefreshing(false);
     }
   }, []);
 
@@ -277,26 +237,16 @@ function WorkspaceShell() {
       ]);
       if (healthRes.status === "fulfilled") {
         setDemoMode(healthRes.value.demo_mode);
-        setStoreLabel(
-          healthRes.value.store_type === "in_memory"
-            ? "Demo Store (Local)"
-            : healthRes.value.store_type === "neon_postgres_redis"
-              ? "Neon Postgres · Redis"
-              : "Neon Postgres"
-        );
-        setApiOnline(true);
       }
       if (meRes.status === "fulfilled") {
         setUser(meRes.value);
-        setInterests(meRes.value.interests_prompt || "");
-        await fetchDashboardData(false);
+        await fetchDashboardData();
       } else {
         setUser(null);
         setLoading(false);
       }
     } catch {
       setUser(null);
-      setApiOnline(false);
       setLoading(false);
     } finally {
       setAuthChecked(true);
@@ -307,29 +257,59 @@ function WorkspaceShell() {
     void bootstrapAuth();
   }, [bootstrapAuth]);
 
+  // Auto-detect browser timezone once per session on initial load
   useEffect(() => {
-    if (!autoPoll || !user) return;
-    const id = setInterval(() => void fetchDashboardData(false), 8000);
-    return () => clearInterval(id);
-  }, [autoPoll, user, fetchDashboardData]);
+    if (!user || tzSyncedRef.current) return;
+    tzSyncedRef.current = true;
+    try {
+      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (
+        browserTz &&
+        browserTz !== user.user_timezone &&
+        !sessionStorage.getItem("mailsquish-tz-synced")
+      ) {
+        sessionStorage.setItem("mailsquish-tz-synced", "1");
+        void api
+          .updateSettings({ user_timezone: browserTz })
+          .then((updated) => setUser(updated))
+          .catch(() => {
+            /* ignore optional timezone detection errors */
+          });
+      }
+    } catch {
+      /* ignore Intl errors */
+    }
+  }, [user]);
+
+  // Silent focus/visibilitychange refresh (throttled to 30s)
+  useEffect(() => {
+    if (!user) return;
+    const handleFocus = () => {
+      if (document.visibilityState === "hidden") return;
+      if (Date.now() - lastFetchRef.current >= 30_000) {
+        void fetchDashboardData();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleFocus);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleFocus);
+    };
+  }, [user, fetchDashboardData]);
 
   const handleDemoLogin = async () => {
     setEnteringDemo(true);
     try {
       const res = await authApi.demoLogin();
       setUser(res.user);
-      setInterests(res.user.interests_prompt || "");
-      await fetchDashboardData(false);
-      push({
-        tone: "success",
-        title: "Signed in to local demo",
-        description: res.user.email,
-      });
+      await fetchDashboardData();
+      push({ tone: "success", title: "Welcome to MailSquish" });
     } catch (err) {
       push({
         tone: "error",
-        title: "Demo login failed",
-        description: err instanceof Error ? err.message : "Request failed",
+        title: "Could not start demo",
+        description: err instanceof Error ? err.message : "Please try again.",
       });
     } finally {
       setEnteringDemo(false);
@@ -350,81 +330,108 @@ function WorkspaceShell() {
     }
   };
 
-  const handleSimulate = async (payload: {
-    preset?: SimulatorPreset;
-    sender?: string;
-    subject?: string;
-    body_html?: string;
-    headers?: Record<string, string>;
-  }) => {
-    const res = await api.simulateEmail(payload);
-    await fetchDashboardData(false);
-    if (res.result) {
-      push({
-        tone: "success",
-        title: `Classified as ${res.result.bucket}`,
-        description: `${res.result.stage_resolved.toUpperCase()} · ${res.result.latency_ms}ms`,
-      });
-    }
-    return res;
+  const handleSaveSettings = async (payload: UserSettingsUpdate) => {
+    const updated = await api.updateSettings(payload);
+    setUser(updated);
   };
 
-  const handleResetRouter = async () => {
-    await api.resetRouter();
-    await fetchDashboardData(false);
+  const handlePause = async (mode: PauseMode) => {
+    setPauseMenuOpen(false);
+    const updated = await api.pause(mode);
+    setUser(updated);
     push({
-      tone: "success",
-      title: "Circuit breakers reset",
-      description: "All LLM providers returned to CLOSED state.",
+      tone: mode === "resume" ? "success" : "info",
+      title:
+        mode === "resume"
+          ? "Protection resumed"
+          : mode === "1h"
+            ? "Paused for 1 hour"
+            : mode === "tomorrow"
+              ? "Paused until tomorrow morning"
+              : "Paused until you resume",
     });
-  };
-
-  const handleSaveInterests = async (text: string) => {
-    const updated = await api.updateInterests(text);
-    setInterests(updated.interests_prompt);
   };
 
   const handleAddRule = async (payload: {
     pattern: string;
     pattern_type: RulePatternType;
     action: RuleAction;
+    label?: string | null;
   }) => {
     await api.addRule(payload);
-    await fetchDashboardData(false);
+    await fetchDashboardData();
   };
 
   const handleDeleteRule = async (rule: SenderRule) => {
     await api.deleteRule(rule.id);
-    await fetchDashboardData(false);
+    await fetchDashboardData();
   };
 
-  const handleRescue = async (processedId: string) => {
-    const res = await api.rescueEmail(processedId);
-    await fetchDashboardData(false);
+  const handleMoveEmail = async (
+    email: ProcessedEmail,
+    destination: "inbox" | "cleaned"
+  ) => {
+    const previousDest: "inbox" | "cleaned" =
+      destination === "inbox" ? "cleaned" : "inbox";
+    await api.moveEmail(email.id, destination);
+    await fetchDashboardData();
     push({
       tone: "success",
-      title: "Rescued to VIP",
-      description: res.rule?.pattern || "Added sender to VIP rules.",
+      title:
+        destination === "inbox" ? "Moved to Inbox" : "Moved to Cleaned",
+      description: email.subject,
+      actionLabel: "Undo",
+      onAction: async () => {
+        await api.moveEmail(email.id, previousDest);
+        await fetchDashboardData();
+      },
     });
   };
 
-  const handleMuteSender = async (senderEmail: string) => {
-    await api.addRule({
+  const handleSetSenderPriority = async (
+    senderEmail: string,
+    action: RuleAction,
+    senderName: string
+  ) => {
+    const prevRule = rules.find((r) => r.pattern === senderEmail);
+    const added = await api.addRule({
       pattern: senderEmail,
       pattern_type: "email",
-      action: "mute",
+      action,
+      label: senderName !== senderEmail ? senderName : null,
     });
-    await fetchDashboardData(false);
+    await fetchDashboardData();
+    const labelMap: Record<RuleAction, string> = {
+      super_important: "Super Important",
+      keep_inbox: "Keep in Inbox",
+      daily_summary: "Daily Summary",
+      always_skip: "Always Skip",
+    };
     push({
-      tone: "info",
-      title: "Sender muted",
+      tone: "success",
+      title: `Set to ${labelMap[action]}`,
       description: senderEmail,
+      actionLabel: "Undo",
+      onAction: async () => {
+        if (prevRule) {
+          await api.addRule({
+            pattern: prevRule.pattern,
+            pattern_type: prevRule.pattern_type,
+            action: prevRule.action,
+            label: prevRule.label,
+          });
+        } else {
+          await api.deleteRule(added.id);
+        }
+        await fetchDashboardData();
+      },
     });
   };
 
   const handleSelectNav = (id: NavId) => {
     setActiveNav(id);
     setMobileNavOpen(false);
+    setPauseMenuOpen(false);
   };
 
   if (!authChecked) {
@@ -451,9 +458,14 @@ function WorkspaceShell() {
     );
   }
 
+  const paused = isUserPaused(user);
   const activeMeta = NAV_META[activeNav];
-  const statusTone = apiOnline ? "healthy" : "urgent";
-  const statusLabel = apiOnline ? "Pipeline Active" : "API Offline";
+  const statusLabel = paused
+    ? "Paused"
+    : user.safe_mode
+      ? "Safe Mode"
+      : "Protecting your inbox";
+  const statusDotColor = paused ? "bg-[#F59E0B]" : "bg-[#10B981]";
 
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col">
@@ -463,20 +475,17 @@ function WorkspaceShell() {
         <span className="text-sm font-semibold tracking-[-0.02em] text-fg">
           MailSquish
         </span>
-        <span className="ml-auto rounded border border-border-hairline bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-fg-muted">
-          v2
-        </span>
       </div>
 
-      {/* Primary Navigation */}
-      <nav aria-label="Workspace navigation" className="flex-1 space-y-0.5 p-3">
+      {/* 4-Tab Navigation */}
+      <nav aria-label="Main navigation" className="flex-1 space-y-0.5 p-3">
         {NAV_ORDER.map((id) => {
           const item = NAV_META[id];
           const active = activeNav === id;
           const count =
-            id === "digest"
+            id === "cleaned"
               ? overview.filtered_count
-              : id === "brain"
+              : id === "priorities"
                 ? rules.length
                 : null;
           return (
@@ -517,7 +526,7 @@ function WorkspaceShell() {
                 {item.label}
               </span>
               {count !== null && count > 0 ? (
-                <span className="relative z-10 font-mono text-[10px] text-fg-muted tabular-nums">
+                <span className="relative z-10 text-[10px] text-fg-muted tabular-nums">
                   {count}
                 </span>
               ) : null}
@@ -529,23 +538,23 @@ function WorkspaceShell() {
       {/* Sidebar Footer */}
       <div className="space-y-2.5 border-t border-border-hairline p-3">
         <div className="rounded-lg border border-border-hairline bg-canvas/60 px-2.5 py-2">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <span className="relative flex h-1.5 w-1.5 shrink-0">
-              {statusTone === "healthy" ? (
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#10B981] opacity-60" />
+              {!paused ? (
+                <span
+                  className={`absolute inline-flex h-full w-full animate-ping rounded-full ${statusDotColor} opacity-55`}
+                />
               ) : null}
               <span
-                className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
-                  statusTone === "healthy" ? "bg-[#10B981]" : "bg-[#F43F5E]"
-                }`}
+                className={`relative inline-flex h-1.5 w-1.5 rounded-full ${statusDotColor}`}
               />
             </span>
             <span className="truncate text-[11px] font-medium text-fg">
               {statusLabel}
             </span>
           </div>
-          <p className="mt-0.5 truncate font-mono text-[10px] text-fg-muted">
-            {storeLabel}
+          <p className="mt-0.5 truncate text-[10px] text-fg-muted">
+            {user.email}
           </p>
         </div>
 
@@ -556,7 +565,7 @@ function WorkspaceShell() {
 
   return (
     <div className="flex min-h-screen bg-canvas text-fg">
-      {/* Desktop Fixed Sidebar */}
+      {/* Desktop Sidebar */}
       <aside className="sticky top-0 hidden h-screen border-r border-border-hairline bg-surface/95 md:flex md:w-60 md:shrink-0 md:flex-col">
         {renderSidebarContent()}
       </aside>
@@ -571,7 +580,7 @@ function WorkspaceShell() {
         <div className="-mx-5 -my-4 h-full">{renderSidebarContent()}</div>
       </Drawer>
 
-      {/* Main Content Area */}
+      {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Sticky Topbar */}
         <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-border-hairline bg-canvas/80 px-4 backdrop-blur-md md:px-6">
@@ -579,7 +588,7 @@ function WorkspaceShell() {
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation menu"
+              aria-label="Open menu"
               className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border-hairline bg-surface text-fg-secondary hover:text-fg md:hidden"
             >
               <Menu className="h-4 w-4" />
@@ -595,43 +604,71 @@ function WorkspaceShell() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <div className="mr-1 hidden items-center lg:flex">
-              <Switch
-                checked={autoPoll}
-                onChange={setAutoPoll}
-                label="Live Sync"
-              />
+            {/* Pause / Resume Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setPauseMenuOpen((prev) => !prev)}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-hairline bg-surface px-2.5 text-xs font-medium text-fg transition-colors hover:border-border-hover hover:bg-elevated"
+              >
+                {paused ? (
+                  <PauseCircle className="h-3.5 w-3.5 text-[#F59E0B]" />
+                ) : (
+                  <PlayCircle className="h-3.5 w-3.5 text-[#10B981]" />
+                )}
+                <span className="hidden sm:inline">{statusLabel}</span>
+                <ChevronDown className="h-3.5 w-3.5 text-fg-muted" />
+              </button>
+
+              {pauseMenuOpen ? (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setPauseMenuOpen(false)}
+                  />
+                  <div className="absolute right-0 top-10 z-50 w-52 rounded-xl border border-border-hairline bg-surface p-1.5 shadow-lg">
+                    {paused ? (
+                      <button
+                        type="button"
+                        onClick={() => void handlePause("resume")}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-[#10B981] hover:bg-elevated cursor-pointer"
+                      >
+                        <PlayCircle className="h-3.5 w-3.5" />
+                        Resume protection
+                      </button>
+                    ) : (
+                      <>
+                        <div className="px-2.5 py-1.5 text-[11px] text-fg-muted">
+                          Pause sorting &amp; alerts
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handlePause("1h")}
+                          className="flex w-full items-center rounded-lg px-2.5 py-2 text-xs text-fg hover:bg-elevated cursor-pointer"
+                        >
+                          For 1 hour
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handlePause("tomorrow")}
+                          className="flex w-full items-center rounded-lg px-2.5 py-2 text-xs text-fg hover:bg-elevated cursor-pointer"
+                        >
+                          Until tomorrow (8 AM)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handlePause("indefinite")}
+                          className="flex w-full items-center rounded-lg px-2.5 py-2 text-xs text-fg hover:bg-elevated cursor-pointer"
+                        >
+                          Until I resume
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : null}
             </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => handleSelectNav("simulator")}
-              className="hidden sm:inline-flex"
-            >
-              <Terminal className="h-3.5 w-3.5" />
-              Test Email
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Refresh telemetry"
-              loading={refreshing}
-              onClick={() => void fetchDashboardData(true)}
-            >
-              {refreshing ? null : <RefreshCw className="h-4 w-4" />}
-            </Button>
-            <button
-              type="button"
-              onClick={() => handleSelectNav("setup")}
-              className="hidden cursor-pointer sm:inline-flex"
-              title={user.email}
-            >
-              <Badge variant="neutral" dot pill className="max-w-[180px] truncate">
-                <span className="truncate font-mono text-[10px]">
-                  {user.email}
-                </span>
-              </Badge>
-            </button>
+
             <Button
               variant="ghost"
               size="icon"
@@ -646,54 +683,50 @@ function WorkspaceShell() {
         </header>
 
         {/* Active View */}
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 md:px-6">
+        <main className="mx-auto w-full max-w-[1160px] flex-1 px-4 py-6 md:px-6">
           <motion.div
             key={activeNav}
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.16, ease: "easeOut" }}
           >
-            {activeNav === "overview" ? (
-              <OverviewView
-                stats={overview}
-                loading={loading}
-                onRefresh={() => fetchDashboardData(true)}
-                onResetRouter={handleResetRouter}
-                onOpenSimulator={() => handleSelectNav("simulator")}
-                onInspectEmail={setInspectedEmail}
-              />
-            ) : null}
-
-            {activeNav === "digest" ? (
-              <DigestWizardView
+            {activeNav === "home" ? (
+              <HomeView
+                user={user}
                 emails={overview.recent_emails}
-                onRescue={handleRescue}
+                loading={loading}
                 onInspectEmail={setInspectedEmail}
-                onOpenSimulator={() => handleSelectNav("simulator")}
+                onOpenSettings={() => handleSelectNav("settings")}
+                onPreviewRecent={() => api.previewRecent()}
               />
             ) : null}
 
-            {activeNav === "simulator" ? (
-              <SimulatorView onSimulate={handleSimulate} />
+            {activeNav === "cleaned" ? (
+              <CleanedView
+                emails={overview.recent_emails}
+                onMoveEmail={handleMoveEmail}
+                onInspectEmail={setInspectedEmail}
+              />
             ) : null}
 
-            {activeNav === "brain" ? (
-              <BrainRulesView
-                interests={interests}
+            {activeNav === "priorities" ? (
+              <PrioritiesView
+                user={user}
                 rules={rules}
-                onSaveInterests={handleSaveInterests}
+                onSaveSettings={handleSaveSettings}
                 onAddRule={handleAddRule}
                 onDeleteRule={handleDeleteRule}
               />
             ) : null}
 
-            {activeNav === "setup" ? (
-              <SetupAccountView
+            {activeNav === "settings" ? (
+              <SettingsView
                 user={user}
-                hasInterests={Boolean(interests.trim())}
+                isPaused={paused}
                 signingOut={signingOut}
-                onOpenBrain={() => handleSelectNav("brain")}
-                onOpenSimulator={() => handleSelectNav("simulator")}
+                onSaveSettings={handleSaveSettings}
+                onPause={handlePause}
+                onOpenPriorities={() => handleSelectNav("priorities")}
                 onSignOut={handleSignOut}
               />
             ) : null}
@@ -705,8 +738,8 @@ function WorkspaceShell() {
       <EmailInspectorDrawer
         email={inspectedEmail}
         onClose={() => setInspectedEmail(null)}
-        onRescue={handleRescue}
-        onMuteSender={handleMuteSender}
+        onMoveEmail={handleMoveEmail}
+        onSetSenderPriority={handleSetSenderPriority}
       />
     </div>
   );

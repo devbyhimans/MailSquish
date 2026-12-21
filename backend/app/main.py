@@ -11,8 +11,10 @@ import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -20,23 +22,34 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
 from app.config import Settings, get_settings
-from app.db import InMemoryDemoStore, create_store, extract_email_and_domain
+from app.db import (
+    DEFAULT_CATEGORY_PREFS,
+    InMemoryDemoStore,
+    create_store,
+    extract_email_and_domain,
+)
 from app.gmail_client import (
-    AI_FILTERED_LABEL,
+    MAILSQUISH_CLEANED_LABEL,
     GmailAPIError,
     GmailClient,
     get_valid_access_token,
 )
 from app.llm_router import LLMRouter
+from app.pipeline import process_email_pipeline
 from app.schemas import (
     EmailPayload,
     GmailWebhookPayload,
     InterestsUpdateRequest,
+    MoveEmailRequest,
     OverviewStats,
+    PauseRequest,
+    PreviewEmailItem,
+    PreviewRecentResponse,
     ProcessedEmailOut,
     ProviderHealth,
     SenderRuleCreate,
     SenderRuleOut,
+    SettingsUpdateRequest,
     SimulateEmailRequest,
     TelegramWebhookPayload,
 )
@@ -134,6 +147,8 @@ def _clear_session_cookie(response: Response, settings: Settings) -> None:
 def _safe_user_response(user: Dict[str, Any]) -> Dict[str, Any]:
     """Serialize safe user fields without ever exposing raw or encrypted OAuth tokens."""
     watch_exp = user.get("watch_expires_at")
+    paused_until = user.get("paused_until")
+    last_digest = user.get("last_digest_sent_at")
     return {
         "id": str(user["id"]),
         "email": user["email"],
@@ -143,6 +158,23 @@ def _safe_user_response(user: Dict[str, Any]) -> Dict[str, Any]:
         "telegram_connected": bool(user.get("telegram_chat_id")),
         "watch_expires_at": watch_exp.isoformat() if hasattr(watch_exp, "isoformat") else watch_exp,
         "is_active": bool(user.get("is_active", True)),
+        "safe_mode": bool(user.get("safe_mode", True)),
+        "paused_until": paused_until.isoformat() if hasattr(paused_until, "isoformat") else paused_until,
+        "work_domain": user.get("work_domain"),
+        "category_prefs": {
+            **DEFAULT_CATEGORY_PREFS,
+            **(user.get("category_prefs") or {}),
+        },
+        "keyword_boosters": list(user.get("keyword_boosters") or []),
+        "digest_enabled": bool(user.get("digest_enabled", True)),
+        "digest_hour": int(user.get("digest_hour", 19)),
+        "user_timezone": str(user.get("user_timezone") or "Asia/Kolkata"),
+        "quiet_hours_enabled": bool(user.get("quiet_hours_enabled", False)),
+        "quiet_start_hour": int(user.get("quiet_start_hour", 23)),
+        "quiet_end_hour": int(user.get("quiet_end_hour", 8)),
+        "last_digest_sent_at": (
+            last_digest.isoformat() if hasattr(last_digest, "isoformat") else last_digest
+        ),
     }
 
 
@@ -410,7 +442,7 @@ def create_app(
         gmail_client: Optional[GmailClient] = None
         try:
             gmail_client = factory(access_token)
-            await gmail_client.ensure_label(AI_FILTERED_LABEL)
+            await gmail_client.ensure_label(MAILSQUISH_CLEANED_LABEL)
             if cfg.google_pubsub_topic:
                 new_hid, new_exp = await gmail_client.renew_watch(cfg.google_pubsub_topic)
                 await store.update_user_watch_expiry(user["id"], new_exp, new_hid)
@@ -599,11 +631,11 @@ def create_app(
                             await store.update_user_telegram_chat_id(target_user["id"], str(chat_id))
                             linked_email = target_user["email"]
                             reply_text = (
-                                f"Linked! Urgent & interesting alerts for *{linked_email}* "
-                                "will now arrive here with feedback buttons."
+                                f"All set! Important emails for *{linked_email}* "
+                                "will arrive here with your Daily Brief."
                             )
                         else:
-                            reply_text = "Link token expired. Click Link Telegram again in MailSquish."
+                            reply_text = "That link expired. Tap Link Telegram in MailSquish Settings to try again."
                     elif "@" in arg:
                         target_email = arg.lower()
                         target_user = await store.get_user_by_email(target_email)
@@ -611,18 +643,18 @@ def create_app(
                             await store.update_user_telegram_chat_id(target_user["id"], str(chat_id))
                             linked_email = target_email
                             reply_text = (
-                                f"Linked! Urgent & interesting alerts for *{target_email}* "
-                                "will now arrive here with feedback buttons."
+                                f"All set! Important emails for *{target_email}* "
+                                "will arrive here with your Daily Brief."
                             )
                         else:
                             reply_text = (
-                                f"No MailSquish account found for `{target_email}`. "
+                                f"We couldn't find a MailSquish account for `{target_email}`. "
                                 "Sign in at https://mail-squish.vercel.app first, then retry."
                             )
                     else:
                         reply_text = (
-                            "That link token expired or was already used. "
-                            "Click Link Telegram again inside MailSquish → Setup & Account."
+                            "That link expired or was already used. "
+                            "Tap Link Telegram inside MailSquish Settings."
                         )
 
                 if cfg.telegram_bot_token:
@@ -737,6 +769,88 @@ def create_app(
             processed += 1
 
         return {"drained": processed}
+
+    @application.post("/internal/cron/daily-digest")
+    async def send_daily_digests(
+        request: Request,
+        x_cron_secret: Optional[str] = Header(default=None),
+        force: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        """Send calm Daily Brief summaries to users whose local hour matches ``digest_hour``."""
+        cfg = _get_settings(request)
+        if not cfg.demo_mode and cfg.cron_secret:
+            if x_cron_secret != cfg.cron_secret:
+                raise HTTPException(status_code=403, detail="Invalid cron secret")
+
+        store = _get_store(request)
+        notifier: Optional[TelegramNotifier] = getattr(
+            request.app.state, "telegram_notifier", None
+        )
+        now_utc = datetime.now(timezone.utc)
+        eligible = await store.get_digest_eligible_users()
+        sent_user_ids: List[str] = []
+        skipped = 0
+
+        for user in eligible:
+            tz_name = str(user.get("user_timezone") or "Asia/Kolkata")
+            try:
+                tz: Any = ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                tz = timezone.utc
+
+            local_hour = now_utc.astimezone(tz).hour
+            if not force and local_hour != int(user.get("digest_hour", 19)):
+                skipped += 1
+                continue
+
+            last_sent = user.get("last_digest_sent_at")
+            if isinstance(last_sent, str):
+                try:
+                    last_sent = datetime.fromisoformat(last_sent.replace("Z", "+00:00"))
+                except ValueError:
+                    last_sent = None
+            if last_sent is not None:
+                if last_sent.tzinfo is None:
+                    last_sent = last_sent.replace(tzinfo=timezone.utc)
+                if not force and (now_utc - last_sent) < timedelta(hours=20):
+                    skipped += 1
+                    continue
+
+            since_dt = last_sent if last_sent is not None else now_utc - timedelta(hours=24)
+            pending_rows = await store.get_pending_digest_emails(user["id"], since_dt=since_dt)
+            updates = [
+                r
+                for r in pending_rows
+                if r.get("bucket") == "interesting" or r.get("deferred_alert", False)
+            ]
+            cleaned_count = sum(1 for r in pending_rows if r.get("bucket") == "useless")
+
+            if not updates and cleaned_count == 0:
+                skipped += 1
+                continue
+
+            delivered = False
+            if notifier is not None:
+                delivered = await notifier.send_daily_digest(
+                    chat_id=user.get("telegram_chat_id"),
+                    updates=updates,
+                    cleaned_count=cleaned_count,
+                )
+            if delivered:
+                await store.mark_emails_digested(
+                    user["id"], [r["id"] for r in pending_rows]
+                )
+                await store.update_last_digest_sent_at(user["id"], now_utc)
+                sent_user_ids.append(user["id"])
+            else:
+                skipped += 1
+
+        return {
+            "checked": len(eligible),
+            "sent": len(sent_user_ids),
+            "skipped": skipped,
+            "sent_user_ids": sent_user_ids,
+        }
 
     # =========================================================================
     # Authenticated Multi-Tenant Dashboard & Simulator APIs (/api/*)
@@ -876,14 +990,211 @@ def create_app(
             user_id=user["id"],
             pattern=sender_email,
             pattern_type="email",
-            action="vip",
+            action="super_important",
         )
         updated = await store.set_user_override(
             user_id=user["id"],
             gmail_message_id=row["gmail_message_id"],
-            override="vip",
+            override="super_important",
         )
         return {"ok": True, "email": updated, "rule": rule}
+
+    @application.post("/api/emails/{email_id}/move")
+    async def move_email(
+        email_id: str,
+        body: MoveEmailRequest,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        cfg = _get_settings(request)
+        store = _get_store(request)
+        row = await store.get_processed_by_id(email_id, user_id=user["id"])
+        if not row:
+            raise HTTPException(status_code=404, detail="Email not found")
+
+        gmail_action = "moved_to_inbox" if body.destination == "inbox" else "moved_to_cleaned"
+        if user.get("oauth_token_enc"):
+            factory = getattr(request.app.state, "gmail_client_factory", GmailClient)
+            gmail_client: Optional[GmailClient] = None
+            try:
+                access_token = await get_valid_access_token(
+                    user=user, store=store, settings=cfg
+                )
+                gmail_client = factory(access_token)
+                if body.destination == "inbox":
+                    gmail_action = await gmail_client.move_to_inbox(row["gmail_message_id"])
+                else:
+                    gmail_action = await gmail_client.move_to_cleaned(row["gmail_message_id"])
+            except Exception as exc:
+                logger.warning("Gmail move action skipped for %s: %s", email_id, exc)
+            finally:
+                if gmail_client is not None:
+                    await gmail_client.aclose()
+
+        updated = await store.move_processed_email(
+            user_id=user["id"],
+            processed_id=email_id,
+            destination=body.destination,
+            gmail_action=gmail_action,
+        )
+        return {"ok": True, "email": updated}
+
+    @application.put("/api/settings")
+    async def update_settings(
+        body: SettingsUpdateRequest,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store = _get_store(request)
+        updates: Dict[str, Any] = {}
+        data = body.model_dump(exclude_unset=True)
+
+        if "interests_prompt" in data and data["interests_prompt"] is not None:
+            updates["interests_prompt"] = data["interests_prompt"]
+        elif "interest_prompt" in data and data["interest_prompt"] is not None:
+            updates["interests_prompt"] = data["interest_prompt"]
+
+        for key in (
+            "safe_mode",
+            "work_domain",
+            "keyword_boosters",
+            "digest_enabled",
+            "digest_hour",
+            "user_timezone",
+            "quiet_hours_enabled",
+            "quiet_start_hour",
+            "quiet_end_hour",
+        ):
+            if key in data:
+                updates[key] = data[key]
+
+        if "category_prefs" in data and data["category_prefs"] is not None:
+            merged_prefs = {
+                **DEFAULT_CATEGORY_PREFS,
+                **(user.get("category_prefs") or {}),
+                **data["category_prefs"],
+            }
+            updates["category_prefs"] = merged_prefs
+
+        if "user_timezone" in updates and updates["user_timezone"]:
+            try:
+                ZoneInfo(str(updates["user_timezone"]))
+            except ZoneInfoNotFoundError as exc:
+                raise HTTPException(status_code=400, detail="Invalid timezone identifier") from exc
+
+        updated = await store.update_user_settings(user["id"], updates)
+        return _safe_user_response(updated)
+
+    @application.post("/api/pause")
+    async def pause_or_resume(
+        body: PauseRequest,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store = _get_store(request)
+        now_utc = datetime.now(timezone.utc)
+        tz_name = str(user.get("user_timezone") or "Asia/Kolkata")
+        try:
+            tz: Any = ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            tz = timezone.utc
+
+        if body.mode == "resume":
+            updated = await store.set_user_pause(user["id"], is_active=True, paused_until=None)
+        elif body.mode == "indefinite":
+            updated = await store.set_user_pause(user["id"], is_active=False, paused_until=None)
+        elif body.mode == "1h":
+            updated = await store.set_user_pause(
+                user["id"], is_active=True, paused_until=now_utc + timedelta(hours=1)
+            )
+        else:
+            # "tomorrow": 8:00 AM next day in user's local timezone
+            local_now = now_utc.astimezone(tz)
+            tomorrow_8am_local = (local_now + timedelta(days=1)).replace(
+                hour=8, minute=0, second=0, microsecond=0
+            )
+            updated = await store.set_user_pause(
+                user["id"],
+                is_active=True,
+                paused_until=tomorrow_8am_local.astimezone(timezone.utc),
+            )
+        return _safe_user_response(updated)
+
+    @application.post("/api/preview-recent", response_model=PreviewRecentResponse)
+    async def preview_recent_emails(
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> PreviewRecentResponse:
+        """Read-only dry run on last 5 real Gmail messages (or samples in DEMO_MODE / disconnected)."""
+        cfg = _get_settings(request)
+        store = _get_store(request)
+        router = _get_router(request)
+        safe_mode = bool(user.get("safe_mode", True))
+
+        messages: List[EmailPayload] = []
+        source = "sample"
+
+        if user.get("oauth_token_enc") and not cfg.demo_mode:
+            factory = getattr(request.app.state, "gmail_client_factory", GmailClient)
+            gmail_client: Optional[GmailClient] = None
+            try:
+                access_token = await get_valid_access_token(
+                    user=user, store=store, settings=cfg
+                )
+                gmail_client = factory(access_token)
+                messages = await gmail_client.list_recent_messages(max_results=5)
+                source = "gmail"
+            except Exception as exc:
+                logger.warning("Preview falling back to sample messages: %s", exc)
+            finally:
+                if gmail_client is not None:
+                    await gmail_client.aclose()
+
+        if not messages:
+            source = "sample"
+            sample_defs = [
+                SIMULATOR_PRESETS["recruiter_interview"],
+                SIMULATOR_PRESETS["bank_alert"],
+                SIMULATOR_PRESETS["saas_newsletter"],
+                SIMULATOR_PRESETS["prompt_injection"],
+                {
+                    "sender": "Store Updates <orders@quickshop.example>",
+                    "subject": "Your order #8421 has been shipped",
+                    "body_html": "<p>Your package is on its way and arrives Thursday.</p>",
+                    "headers": {},
+                },
+            ]
+            for idx, s in enumerate(sample_defs, start=1):
+                messages.append(
+                    EmailPayload(
+                        gmail_message_id=f"preview-sample-{idx}",
+                        sender=s["sender"],
+                        subject=s["subject"],
+                        body_html=s["body_html"],
+                        headers=s.get("headers", {}),
+                    )
+                )
+
+        items: List[PreviewEmailItem] = []
+        for msg in messages[:5]:
+            result = await process_email_pipeline(
+                email=msg,
+                user=user,
+                job_id=None,
+                store=store,
+                llm_router=router,
+                settings=cfg,
+                gmail_client=None,
+                telegram_notifier=None,
+                dry_run=True,
+            )
+            items.append(PreviewEmailItem(**result))
+
+        return PreviewRecentResponse(
+            source=source,  # type: ignore[arg-type]
+            safe_mode=safe_mode,
+            items=items,
+        )
 
     @application.get("/api/settings/interests")
     async def get_interests(
@@ -922,6 +1233,7 @@ def create_app(
             pattern=body.pattern,
             pattern_type=body.pattern_type,
             action=body.action,
+            label=body.label,
         )
         return SenderRuleOut(**rule)
 

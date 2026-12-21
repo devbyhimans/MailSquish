@@ -21,7 +21,8 @@ from app.security import decrypt_token_dict, encrypt_token_dict
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-AI_FILTERED_LABEL = "AI/Filtered"
+MAILSQUISH_CLEANED_LABEL = "MailSquish/Cleaned"
+AI_FILTERED_LABEL = "AI/Filtered"  # legacy fallback label name
 
 
 async def get_valid_access_token(
@@ -279,15 +280,21 @@ class GmailClient:
             history_id=str(data.get("historyId")) if data.get("historyId") else None,
         )
 
-    async def ensure_label(self, label_name: str = AI_FILTERED_LABEL) -> str:
-        """Get or create a Gmail label ID for ``AI/Filtered``."""
+    async def ensure_label(self, label_name: str = MAILSQUISH_CLEANED_LABEL) -> str:
+        """Get or create a Gmail label ID for ``MailSquish/Cleaned`` (reusing legacy label if requested)."""
         client = await self._get_client()
         resp = await client.get(f"{GMAIL_API_BASE}/labels", headers=self._headers())
         self._check_invalid_grant(resp)
         if resp.status_code == 200:
-            for lbl in resp.json().get("labels", []) or []:
+            labels = resp.json().get("labels", []) or []
+            for lbl in labels:
                 if lbl.get("name") == label_name:
                     return str(lbl["id"])
+            # Gracefully recognize legacy AI/Filtered if MailSquish/Cleaned does not exist yet
+            if label_name == MAILSQUISH_CLEANED_LABEL:
+                for lbl in labels:
+                    if lbl.get("name") == AI_FILTERED_LABEL:
+                        return str(lbl["id"])
 
         create_resp = await client.post(
             f"{GMAIL_API_BASE}/labels",
@@ -303,12 +310,26 @@ class GmailClient:
             return str(create_resp.json()["id"])
         raise GmailAPIError(create_resp.status_code, create_resp.text[:300])
 
-    async def archive_with_ai_filtered_label(self, gmail_message_id: str) -> str:
-        """Safely apply ``AI/Filtered`` label and remove ``INBOX`` via ``messages.modify``.
+    async def apply_cleaned_label_safe_mode(self, gmail_message_id: str) -> str:
+        """Safe Mode: apply ``MailSquish/Cleaned`` label ONLY and keep message in ``INBOX``."""
+        label_id = await self.ensure_label(MAILSQUISH_CLEANED_LABEL)
+        client = await self._get_client()
+        resp = await client.post(
+            f"{GMAIL_API_BASE}/messages/{gmail_message_id}/modify",
+            headers=self._headers(),
+            json={"addLabelIds": [label_id]},
+        )
+        self._check_invalid_grant(resp)
+        if resp.status_code != 200:
+            raise GmailAPIError(resp.status_code, resp.text[:300])
+        return "labeled_safe_mode"
+
+    async def move_to_cleaned(self, gmail_message_id: str) -> str:
+        """Auto-Clean: apply ``MailSquish/Cleaned`` label and remove ``INBOX``.
 
         NEVER deletes messages permanently.
         """
-        label_id = await self.ensure_label(AI_FILTERED_LABEL)
+        label_id = await self.ensure_label(MAILSQUISH_CLEANED_LABEL)
         client = await self._get_client()
         resp = await client.post(
             f"{GMAIL_API_BASE}/messages/{gmail_message_id}/modify",
@@ -318,7 +339,54 @@ class GmailClient:
         self._check_invalid_grant(resp)
         if resp.status_code != 200:
             raise GmailAPIError(resp.status_code, resp.text[:300])
-        return "archived_ai_filtered"
+        return "moved_to_cleaned"
+
+    async def move_to_inbox(self, gmail_message_id: str) -> str:
+        """Restore a message to ``INBOX`` and remove ``MailSquish/Cleaned`` / legacy label if present."""
+        client = await self._get_client()
+        remove_ids: List[str] = []
+        lbl_resp = await client.get(f"{GMAIL_API_BASE}/labels", headers=self._headers())
+        self._check_invalid_grant(lbl_resp)
+        if lbl_resp.status_code == 200:
+            for lbl in lbl_resp.json().get("labels", []) or []:
+                if lbl.get("name") in (MAILSQUISH_CLEANED_LABEL, AI_FILTERED_LABEL):
+                    remove_ids.append(str(lbl["id"]))
+        body: Dict[str, Any] = {"addLabelIds": ["INBOX"]}
+        if remove_ids:
+            body["removeLabelIds"] = remove_ids
+        resp = await client.post(
+            f"{GMAIL_API_BASE}/messages/{gmail_message_id}/modify",
+            headers=self._headers(),
+            json=body,
+        )
+        self._check_invalid_grant(resp)
+        if resp.status_code != 200:
+            raise GmailAPIError(resp.status_code, resp.text[:300])
+        return "moved_to_inbox"
+
+    async def archive_with_ai_filtered_label(self, gmail_message_id: str) -> str:
+        """Backward-compatible wrapper delegating to ``move_to_cleaned``."""
+        return await self.move_to_cleaned(gmail_message_id)
+
+    async def list_recent_messages(self, max_results: int = 5) -> List[EmailPayload]:
+        """Read-only fetch of the latest ``max_results`` INBOX messages for preview dry runs."""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{GMAIL_API_BASE}/messages",
+            headers=self._headers(),
+            params={"labelIds": "INBOX", "maxResults": max_results},
+        )
+        self._check_invalid_grant(resp)
+        if resp.status_code != 200:
+            raise GmailAPIError(resp.status_code, resp.text[:300])
+        msg_refs = resp.json().get("messages", []) or []
+        results: List[EmailPayload] = []
+        for ref in msg_refs[:max_results]:
+            mid = ref.get("id")
+            if not mid:
+                continue
+            results.append(await self.get_message(mid))
+        return results
 
     async def renew_watch(self, topic_name: str) -> Tuple[str, datetime]:
         """Renew Gmail Pub/Sub watch subscription via ``users.watch``."""
