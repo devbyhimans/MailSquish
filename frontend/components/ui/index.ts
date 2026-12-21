@@ -5,7 +5,6 @@ export type { BadgeVariant } from "./Badge";
 export { Switch } from "./Switch";
 export { Select } from "./Select";
 export type { SelectOption } from "./Select";
-export { SenderAvatar } from "./SenderAvatar";
 export { Drawer } from "./Drawer";
 export { ToastProvider, useToast } from "./Toast";
 export { Skeleton } from "./Skeleton";

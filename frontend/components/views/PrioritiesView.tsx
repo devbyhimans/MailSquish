@@ -25,7 +25,6 @@ import {
   CardTitle,
   EmptyState,
   Select,
-  SenderAvatar,
   useToast,
   type BadgeVariant,
 } from "@/components/ui";
@@ -45,81 +44,49 @@ const CATEGORIES: {
   label: string;
   hint: string;
   icon: React.ReactNode;
-  badgeClass: string;
 }[] = [
   {
     key: "work",
     label: "Work",
     hint: "Colleagues, projects, and team threads",
     icon: <Building2 className="h-4 w-4" />,
-    badgeClass:
-      "bg-blue-50 text-blue-600 border-blue-100 dark:bg-blue-500/15 dark:text-blue-400 dark:border-blue-500/20",
   },
   {
     key: "jobs",
     label: "Jobs",
     hint: "Interviews, recruiters, and offers",
     icon: <Briefcase className="h-4 w-4" />,
-    badgeClass:
-      "bg-violet-50 text-violet-600 border-violet-100 dark:bg-violet-500/15 dark:text-violet-400 dark:border-violet-500/20",
   },
   {
     key: "banks",
     label: "Banks & Security",
     hint: "Alerts, statements, and sign-in codes",
     icon: <CreditCard className="h-4 w-4" />,
-    badgeClass:
-      "bg-emerald-50 text-emerald-600 border-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-400 dark:border-emerald-500/20",
   },
   {
     key: "travel",
     label: "Travel",
     hint: "Flights, hotels, and bookings",
     icon: <Plane className="h-4 w-4" />,
-    badgeClass:
-      "bg-sky-50 text-sky-600 border-sky-100 dark:bg-sky-500/15 dark:text-sky-400 dark:border-sky-500/20",
   },
   {
     key: "shopping",
     label: "Shopping",
     hint: "Order updates and delivery notices",
     icon: <ShoppingBag className="h-4 w-4" />,
-    badgeClass:
-      "bg-amber-50 text-amber-600 border-amber-100 dark:bg-amber-500/15 dark:text-amber-400 dark:border-amber-500/20",
   },
   {
     key: "newsletters",
     label: "Newsletters",
     hint: "Digests, updates, and marketing blasts",
     icon: <Newspaper className="h-4 w-4" />,
-    badgeClass:
-      "bg-rose-50 text-rose-600 border-rose-100 dark:bg-rose-500/15 dark:text-rose-400 dark:border-rose-500/20",
   },
 ];
 
-const CATEGORY_MODES: {
-  id: CategoryAction;
-  label: string;
-  activeClass: string;
-}[] = [
-  {
-    id: "instant",
-    label: "Instant Alert",
-    activeClass:
-      "border border-[#F43F5E]/25 bg-[#F43F5E]/10 text-[#E11D48] shadow-sm dark:bg-[#F43F5E]/18 dark:text-[#FB7185]",
-  },
-  {
-    id: "daily_summary",
-    label: "Daily Summary",
-    activeClass:
-      "border border-[#635BFF]/25 bg-[#635BFF]/10 text-[#5147F5] shadow-sm dark:bg-[#7A73FF]/18 dark:text-[#A5B4FC]",
-  },
-  {
-    id: "auto_skip",
-    label: "Auto-Skip",
-    activeClass:
-      "border border-border-hairline bg-surface text-fg-secondary shadow-sm dark:bg-elevated dark:text-[#CBD5E1]",
-  },
+const CATEGORY_MODES: { id: CategoryAction; label: string }[] = [
+  { id: "instant", label: "Instant Alert" },
+  { id: "daily_summary", label: "Daily Summary" },
+  { id: "auto_skip", label: "Auto-Skip" },
 ];
 
 const RULE_ACTION_META: Record<
@@ -392,9 +359,7 @@ export function PrioritiesView({
                 className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-3.5"
               >
                 <div className="flex items-start gap-3">
-                  <span
-                    className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${cat.badgeClass}`}
-                  >
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border-hairline bg-canvas text-fg-secondary">
                     {cat.icon}
                   </span>
                   <div>
@@ -405,7 +370,7 @@ export function PrioritiesView({
                   </div>
                 </div>
 
-                <div className="inline-flex gap-0.5 rounded-lg border border-border-hairline bg-canvas p-0.5 self-start sm:self-auto">
+                <div className="inline-flex rounded-lg border border-border-hairline bg-canvas p-0.5 self-start sm:self-auto">
                   {CATEGORY_MODES.map((m) => {
                     const active = current === m.id;
                     return (
@@ -413,10 +378,10 @@ export function PrioritiesView({
                         key={m.id}
                         type="button"
                         onClick={() => handleCategoryChange(cat.key, m.id)}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                           active
-                            ? m.activeClass
-                            : "border border-transparent text-fg-secondary hover:text-fg"
+                            ? "bg-elevated text-fg shadow-sm"
+                            : "text-fg-secondary hover:text-fg"
                         }`}
                       >
                         {m.label}
@@ -473,7 +438,7 @@ export function PrioritiesView({
                 {workDomains.map((domain) => (
                   <span
                     key={domain}
-                    className="inline-flex items-center gap-1 rounded-md border border-[#635BFF]/20 bg-[#635BFF]/10 px-2.5 py-1 text-xs font-medium text-[#4F46E5] dark:bg-[#7A73FF]/18 dark:text-[#A5B4FC]"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#6366F1]/30 bg-[#6366F1]/10 px-2.5 py-1 text-xs font-medium text-[#4F46E5] dark:text-[#A5B4FC]"
                   >
                     @{domain}
                     <button
@@ -536,7 +501,7 @@ export function PrioritiesView({
               {keywords.map((kw) => (
                 <span
                   key={kw}
-                  className="inline-flex items-center gap-1 rounded-md border border-[#635BFF]/20 bg-[#635BFF]/10 px-2.5 py-1 text-xs font-medium text-[#4F46E5] dark:bg-[#7A73FF]/18 dark:text-[#A5B4FC]"
+                  className="inline-flex items-center gap-1 rounded-md border border-[#6366F1]/30 bg-[#6366F1]/10 px-2.5 py-1 text-xs font-medium text-[#4F46E5] dark:text-[#A5B4FC]"
                 >
                   {kw}
                   <button
@@ -701,12 +666,8 @@ export function PrioritiesView({
                   key={rule.id}
                   className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 hover:bg-elevated/40"
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <SenderAvatar
-                      sender={rule.label || rule.pattern}
-                      size="sm"
-                    />
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="truncate text-xs font-medium text-fg">
                         {rule.pattern_type === "domain"
                           ? `@${rule.pattern}`

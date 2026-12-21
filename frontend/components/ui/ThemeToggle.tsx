@@ -3,10 +3,10 @@
 import React, { useEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 
-type Theme = "light" | "dark";
+type Theme = "dark" | "light";
 
 export function ThemeToggle({ compact = false }: { compact?: boolean }) {
-  const [theme, setTheme] = useState<Theme>("light");
+  const [theme, setTheme] = useState<Theme>("dark");
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
@@ -39,10 +39,10 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
         title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
         className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border-hairline bg-surface text-fg-secondary hover:border-border-hover hover:text-fg transition-colors cursor-pointer"
       >
-        {mounted && theme === "dark" ? (
-          <Sun className="h-4 w-4" />
-        ) : (
+        {mounted && theme === "light" ? (
           <Moon className="h-4 w-4" />
+        ) : (
+          <Sun className="h-4 w-4" />
         )}
       </button>
     );
@@ -53,22 +53,19 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
       type="button"
       onClick={toggle}
       aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-      className="flex w-full items-center justify-between rounded-lg border border-border-hairline bg-canvas/80 px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:border-border-hover hover:text-fg transition-colors cursor-pointer"
+      className="flex w-full items-center justify-between rounded-lg border border-border-hairline bg-canvas/60 px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:border-border-hover hover:text-fg transition-colors cursor-pointer"
     >
       <span className="flex items-center gap-2">
-        {mounted && theme === "dark" ? (
-          <Moon className="h-3.5 w-3.5 text-[#7A73FF]" />
+        {mounted && theme === "light" ? (
+          <Sun className="h-3.5 w-3.5" />
         ) : (
-          <Sun className="h-3.5 w-3.5 text-[#F59E0B]" />
+          <Moon className="h-3.5 w-3.5" />
         )}
-        <span>{mounted && theme === "dark" ? "Dark Mode" : "Light Mode"}</span>
+        <span>{mounted && theme === "light" ? "Light Mode" : "Dark Mode"}</span>
       </span>
-      <span
-        className={`h-2 w-2 rounded-full transition-colors ${
-          mounted && theme === "dark" ? "bg-[#7A73FF]" : "bg-[#635BFF]"
-        }`}
-        aria-hidden="true"
-      />
+      <span className="font-mono text-[10px] text-fg-muted">
+        {mounted && theme === "light" ? "PORCELAIN" : "OBSIDIAN"}
+      </span>
     </button>
   );
 }

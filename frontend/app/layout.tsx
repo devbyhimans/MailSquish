@@ -19,7 +19,7 @@ export const metadata: Metadata = {
     "Keep important emails front and center, get a quiet Daily Brief, and organize low-priority mail safely without deleting anything.",
 };
 
-const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("mailsquish-theme");if(t==="dark"){document.documentElement.classList.add("dark");}else{document.documentElement.classList.remove("dark");}}catch(e){document.documentElement.classList.remove("dark");}})();`;
+const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("mailsquish-theme");if(t==="light"){document.documentElement.classList.remove("dark");}else{document.documentElement.classList.add("dark");}}catch(e){document.documentElement.classList.add("dark");}})();`;
 
 export default function RootLayout({
   children,
@@ -29,13 +29,13 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable}`}
+      className={`${geistSans.variable} ${geistMono.variable} dark`}
       suppressHydrationWarning
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
-      <body className="font-sans antialiased min-h-screen bg-canvas text-fg selection:bg-[#635BFF]/20 selection:text-fg">
+      <body className="font-sans antialiased min-h-screen bg-canvas text-fg selection:bg-accent/25 selection:text-fg">
         <MotionConfig reducedMotion="user">{children}</MotionConfig>
       </body>
     </html>

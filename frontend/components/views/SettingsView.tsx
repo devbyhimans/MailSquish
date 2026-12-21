@@ -251,7 +251,7 @@ export function SettingsView({
           <CardHeader>
             <div>
               <CardTitle className="flex items-center gap-2">
-                <BellRing className="h-4 w-4 text-[#635BFF] dark:text-[#8E88FF]" />
+                <BellRing className="h-4 w-4 text-[#818CF8]" />
                 Daily Brief
               </CardTitle>
               <CardDescription>
@@ -319,7 +319,7 @@ export function SettingsView({
           <CardHeader>
             <div>
               <CardTitle className="flex items-center gap-2">
-                <Moon className="h-4 w-4 text-[#635BFF] dark:text-[#8E88FF]" />
+                <Moon className="h-4 w-4 text-[#818CF8]" />
                 Quiet Hours
               </CardTitle>
               <CardDescription>
@@ -407,7 +407,7 @@ export function SettingsView({
         <div className="divide-y divide-border-hairline">
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
             <div className="flex items-center gap-3">
-              <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-rose-100 bg-rose-50 text-rose-600 dark:border-rose-500/20 dark:bg-rose-500/15 dark:text-rose-400">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border-hairline bg-canvas text-fg-secondary">
                 <Mail className="h-4 w-4" />
               </span>
               <div>
@@ -432,7 +432,7 @@ export function SettingsView({
 
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
             <div className="flex items-center gap-3">
-              <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#635BFF]/20 bg-[#635BFF]/10 text-[#635BFF] dark:border-[#7A73FF]/25 dark:bg-[#7A73FF]/18 dark:text-[#A5B4FC]">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border-hairline bg-canvas text-fg-secondary">
                 <SlidersHorizontal className="h-4 w-4" />
               </span>
               <div>
@@ -450,7 +450,7 @@ export function SettingsView({
 
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
             <div className="flex items-center gap-3">
-              <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-sky-100 bg-sky-50 text-sky-600 dark:border-sky-500/20 dark:bg-sky-500/15 dark:text-sky-400">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border-hairline bg-canvas text-fg-secondary">
                 <Bot className="h-4 w-4" />
               </span>
               <div>

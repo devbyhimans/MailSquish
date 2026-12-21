@@ -2,53 +2,43 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Light Mode — Blurple & Silk (Default) */
+/* Light Mode — Porcelain Precision */
 :root {
-  --bg-canvas: #F7F8FC;
-  --bg-sidebar: #FFFFFF;
+  --bg-canvas: #FAFAFA;
   --bg-surface: #FFFFFF;
-  --bg-elevated: #F1F3F9;
-  --border-hairline: #E6E8F0;
-  --border-hover: #D2D6E4;
-  --text-primary: #0F172A;
-  --text-secondary: #475569;
-  --text-muted: #64748B;
-  --accent-brand: #635BFF;
-  --accent-brand-hover: #5147F5;
-  --cta-bg: #635BFF;
-  --cta-fg: #FFFFFF;
-  --cta-hover: #5147F5;
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -12px rgba(99, 91, 255, 0.10);
+  --bg-elevated: #F4F4F5;
+  --border-hairline: #E4E4E7;
+  --border-hover: #D4D4D8;
+  --text-primary: #09090B;
+  --text-secondary: #52525B;
+  --text-muted: #71717A;
+  --cta-bg: #09090B;
+  --cta-fg: #FAFAFA;
+  --cta-hover: #27272A;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
   --surface-highlight: none;
-  --ambient-glow:
-    radial-gradient(52% 38% at 50% 0%, rgba(99, 91, 255, 0.08) 0%, transparent 100%),
-    radial-gradient(40% 34% at 96% 4%, rgba(14, 165, 233, 0.07) 0%, transparent 100%);
-  --ring-focus: rgba(99, 91, 255, 0.24);
+  --ambient-glow: radial-gradient(60% 40% at 50% 0%, rgba(99, 102, 241, 0.045) 0%, transparent 100%);
+  --ring-focus: rgba(99, 102, 241, 0.35);
   color-scheme: light;
 }
 
-/* Dark Mode — Midnight Silk (On Toggle) */
+/* Dark Mode — Obsidian Precision (Default) */
 .dark {
-  --bg-canvas: #0B0F1A;
-  --bg-sidebar: #0F1424;
-  --bg-surface: #131A2E;
-  --bg-elevated: #1A233D;
+  --bg-canvas: #09090B;
+  --bg-surface: #111114;
+  --bg-elevated: #18181B;
   --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-hover: rgba(255, 255, 255, 0.16);
-  --text-primary: #F8FAFC;
-  --text-secondary: #94A3B8;
-  --text-muted: #64748B;
-  --accent-brand: #7A73FF;
-  --accent-brand-hover: #8E88FF;
-  --cta-bg: #7A73FF;
-  --cta-fg: #FFFFFF;
-  --cta-hover: #8E88FF;
-  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 30px -18px rgba(0, 0, 0, 0.55);
-  --surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --ambient-glow:
-    radial-gradient(54% 40% at 48% 0%, rgba(99, 91, 255, 0.12) 0%, transparent 100%),
-    radial-gradient(38% 32% at 96% 4%, rgba(16, 185, 129, 0.06) 0%, transparent 100%);
-  --ring-focus: rgba(122, 115, 255, 0.35);
+  --border-hover: rgba(255, 255, 255, 0.15);
+  --text-primary: #FAFAFA;
+  --text-secondary: #A1A1AA;
+  --text-muted: #71717A;
+  --cta-bg: #FAFAFA;
+  --cta-fg: #09090B;
+  --cta-hover: #E4E4E7;
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --ambient-glow: radial-gradient(55% 38% at 50% 0%, rgba(99, 102, 241, 0.07) 0%, transparent 100%);
+  --ring-focus: rgba(99, 102, 241, 0.45);
   color-scheme: dark;
 }
 
@@ -62,7 +52,7 @@ body {
 body {
   background-image: var(--ambient-glow);
   background-repeat: no-repeat;
-  background-size: 100% 620px;
+  background-size: 100% 560px;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
@@ -113,7 +103,7 @@ body {
 
 /* Shared form input focus ring */
 .precision-input {
-  background-color: var(--bg-surface);
+  background-color: var(--bg-canvas);
   border: 1px solid var(--border-hairline);
   color: var(--text-primary);
   transition: border-color 150ms ease, box-shadow 150ms ease;
@@ -129,6 +119,6 @@ body {
 
 .precision-input:focus {
   outline: none;
-  border-color: var(--accent-brand);
+  border-color: #6366F1;
   box-shadow: 0 0 0 3px var(--ring-focus);
 }

@@ -20,15 +20,15 @@ export interface ButtonProps
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-gradient-to-b from-[#6C65FF] to-[#5B52F5] text-white border border-[#5147F5]/60 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_12px_-3px_rgba(99,91,255,0.42)] hover:from-[#5F58F7] hover:to-[#4D44E8] dark:from-[#7F78FF] dark:to-[#655CFF]",
+    "bg-cta-bg text-cta-fg hover:bg-cta-hover border border-transparent shadow-sm",
   secondary:
-    "bg-surface text-fg border border-border-hairline hover:bg-elevated hover:border-border-hover shadow-[0_1px_2px_rgba(15,23,42,0.03)]",
+    "bg-surface text-fg border border-border-hairline hover:bg-elevated hover:border-border-hover",
   ghost:
     "bg-transparent text-fg-secondary border border-transparent hover:bg-elevated hover:text-fg",
   danger:
-    "bg-[#F43F5E]/10 text-[#E11D48] dark:text-[#FB7185] border border-[#F43F5E]/25 hover:bg-[#F43F5E]/18",
+    "bg-[#F43F5E]/10 text-[#F43F5E] border border-[#F43F5E]/25 hover:bg-[#F43F5E]/20",
   indigo:
-    "bg-[#635BFF]/10 text-[#5147F5] dark:text-[#A5B4FC] border border-[#635BFF]/22 hover:bg-[#635BFF]/18",
+    "bg-[#6366F1] text-white border border-transparent hover:bg-[#5558E8]",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {

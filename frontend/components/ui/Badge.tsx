@@ -10,26 +10,26 @@ export type BadgeVariant =
 
 const VARIANT_CLASSES: Record<BadgeVariant, string> = {
   urgent:
-    "bg-[#F43F5E]/10 text-[#E11D48] dark:bg-[#F43F5E]/15 dark:text-[#FB7185] border-[#F43F5E]/25",
+    "bg-[#F43F5E]/12 text-[#E11D48] dark:text-[#FB7185] border-[#F43F5E]/25",
   interesting:
-    "bg-[#635BFF]/10 text-[#5147F5] dark:bg-[#7A73FF]/16 dark:text-[#A5B4FC] border-[#635BFF]/22",
+    "bg-[#6366F1]/12 text-[#4F46E5] dark:text-[#A5B4FC] border-[#6366F1]/25",
   healthy:
-    "bg-[#10B981]/10 text-[#047857] dark:bg-[#10B981]/15 dark:text-[#34D399] border-[#10B981]/25",
+    "bg-[#10B981]/12 text-[#059669] dark:text-[#34D399] border-[#10B981]/25",
   uncertain:
-    "bg-[#F59E0B]/10 text-[#B45309] dark:bg-[#F59E0B]/15 dark:text-[#FBBF24] border-[#F59E0B]/25",
+    "bg-[#F59E0B]/12 text-[#B45309] dark:text-[#FBBF24] border-[#F59E0B]/25",
   neutral:
-    "bg-[#F1F5F9] text-[#475569] dark:bg-elevated dark:text-[#94A3B8] border-border-hairline",
+    "bg-elevated text-fg-secondary border-border-hairline",
   indigo:
-    "bg-[#635BFF]/10 text-[#5147F5] dark:bg-[#7A73FF]/16 dark:text-[#A5B4FC] border-[#635BFF]/22",
+    "bg-[#6366F1]/12 text-[#4F46E5] dark:text-[#818CF8] border-[#6366F1]/25",
 };
 
 const DOT_CLASSES: Record<BadgeVariant, string> = {
   urgent: "bg-[#F43F5E]",
-  interesting: "bg-[#635BFF] dark:bg-[#818CF8]",
+  interesting: "bg-[#818CF8]",
   healthy: "bg-[#10B981]",
   uncertain: "bg-[#F59E0B]",
-  neutral: "bg-[#94A3B8]",
-  indigo: "bg-[#635BFF] dark:bg-[#818CF8]",
+  neutral: "bg-[#A1A1AA]",
+  indigo: "bg-[#6366F1]",
 };
 
 export interface BadgeProps {

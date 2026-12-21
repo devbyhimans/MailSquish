@@ -19,7 +19,6 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
-  SenderAvatar,
   Skeleton,
   type BadgeVariant,
 } from "@/components/ui";
@@ -92,7 +91,7 @@ export function HomeView({
     <div className="space-y-6">
       {/* Safe Mode gentle callout */}
       {user.safe_mode ? (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-emerald-200/80 bg-emerald-50/85 px-4 py-3 dark:border-emerald-500/25 dark:bg-emerald-950/35">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#10B981]/25 bg-[#10B981]/[0.07] px-4 py-3">
           <div className="flex items-start gap-2.5 text-xs">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" />
             <div>
@@ -110,85 +109,64 @@ export function HomeView({
             variant="secondary"
             size="sm"
             onClick={onOpenSettings}
-            className="shrink-0 bg-white dark:bg-elevated"
+            className="shrink-0"
           >
             Manage in Settings
           </Button>
         </div>
       ) : null}
 
-      {/* Calm 3-card summary strip with colored top accent bars */}
+      {/* Calm 3-card summary strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <Card className="relative overflow-hidden">
-          <div className="h-[3px] w-full bg-[#F43F5E]" aria-hidden="true" />
-          <div className="p-5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-fg-secondary">
-                Important
-              </span>
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-rose-50 text-[#F43F5E] dark:bg-rose-500/15 dark:text-[#FB7185]">
-                <Bell className="h-4 w-4" />
-              </span>
-            </div>
-            {loading ? (
-              <Skeleton className="mt-2 h-8 w-14" />
-            ) : (
-              <div className="mt-1.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
-                {counts.important}
-              </div>
-            )}
-            <p className="mt-1.5 text-xs text-fg-muted">
-              Kept in Inbox with quick alerts
-            </p>
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Important</span>
+            <Bell className="h-3.5 w-3.5 text-[#F43F5E]" />
           </div>
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-14" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {counts.important}
+            </div>
+          )}
+          <p className="mt-1.5 text-xs text-fg-muted">
+            Kept in Inbox with quick alerts
+          </p>
         </Card>
 
-        <Card className="relative overflow-hidden">
-          <div className="h-[3px] w-full bg-[#635BFF]" aria-hidden="true" />
-          <div className="p-5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-fg-secondary">
-                Updates
-              </span>
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[#635BFF]/10 text-[#635BFF] dark:bg-[#7A73FF]/18 dark:text-[#A5B4FC]">
-                <Mail className="h-4 w-4" />
-              </span>
-            </div>
-            {loading ? (
-              <Skeleton className="mt-2 h-8 w-14" />
-            ) : (
-              <div className="mt-1.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
-                {counts.updates}
-              </div>
-            )}
-            <p className="mt-1.5 text-xs text-fg-muted">
-              Easy to scan in your Daily Brief
-            </p>
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Updates</span>
+            <Mail className="h-3.5 w-3.5 text-[#818CF8]" />
           </div>
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-14" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {counts.updates}
+            </div>
+          )}
+          <p className="mt-1.5 text-xs text-fg-muted">
+            Easy to scan in your Daily Brief
+          </p>
         </Card>
 
-        <Card className="relative overflow-hidden">
-          <div className="h-[3px] w-full bg-[#10B981]" aria-hidden="true" />
-          <div className="p-5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-fg-secondary">
-                Cleaned safely
-              </span>
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-[#10B981] dark:bg-emerald-500/15 dark:text-[#34D399]">
-                <Archive className="h-4 w-4" />
-              </span>
-            </div>
-            {loading ? (
-              <Skeleton className="mt-2 h-8 w-14" />
-            ) : (
-              <div className="mt-1.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
-                {counts.cleaned}
-              </div>
-            )}
-            <p className="mt-1.5 text-xs text-fg-muted">
-              Labeled, never deleted
-            </p>
+        <Card padded>
+          <div className="flex items-center justify-between text-xs font-medium text-fg-secondary">
+            <span>Cleaned safely</span>
+            <Archive className="h-3.5 w-3.5 text-fg-muted" />
           </div>
+          {loading ? (
+            <Skeleton className="mt-3 h-8 w-14" />
+          ) : (
+            <div className="mt-2.5 text-3xl font-semibold tracking-tight text-fg tabular-nums">
+              {counts.cleaned}
+            </div>
+          )}
+          <p className="mt-1.5 text-xs text-fg-muted">
+            Labeled, never deleted
+          </p>
         </Card>
       </div>
 
@@ -198,7 +176,7 @@ export function HomeView({
           <CardHeader>
             <div>
               <CardTitle className="flex items-center gap-2">
-                <Eye className="h-4 w-4 text-[#635BFF] dark:text-[#8E88FF]" />
+                <Eye className="h-4 w-4 text-[#818CF8]" />
                 Read-only preview ({previewData.items.length} emails)
               </CardTitle>
               <CardDescription>
@@ -225,27 +203,24 @@ export function HomeView({
                   key={item.gmail_message_id}
                   className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-5 py-3.5"
                 >
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
-                    <SenderAvatar sender={item.sender} size="sm" className="mt-0.5" />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-xs font-medium text-fg">
-                          {formatSenderName(item.sender)}
-                        </span>
-                        <Badge variant={meta.variant} dot>
-                          {meta.label}
-                        </Badge>
-                        {item.action_needed ? (
-                          <Badge variant="uncertain">{item.action_needed}</Badge>
-                        ) : null}
-                      </div>
-                      <p className="text-xs font-medium text-fg">
-                        {item.subject}
-                      </p>
-                      <p className="text-xs text-fg-secondary">
-                        {item.summary_bullets?.[0] || item.summary}
-                      </p>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-xs font-medium text-fg">
+                        {formatSenderName(item.sender)}
+                      </span>
+                      <Badge variant={meta.variant} dot>
+                        {meta.label}
+                      </Badge>
+                      {item.action_needed ? (
+                        <Badge variant="uncertain">{item.action_needed}</Badge>
+                      ) : null}
                     </div>
+                    <p className="text-xs font-medium text-fg">
+                      {item.subject}
+                    </p>
+                    <p className="text-xs text-fg-secondary">
+                      {item.summary_bullets?.[0] || item.summary}
+                    </p>
                   </div>
                   <span className="shrink-0 text-[11px] text-fg-muted">
                     {item.would_clean
@@ -262,7 +237,7 @@ export function HomeView({
       ) : null}
 
       {/* Recent Mail Feed */}
-      <Card className="overflow-hidden">
+      <Card>
         <CardHeader className="flex-wrap">
           <div>
             <CardTitle>Recent mail</CardTitle>
@@ -271,7 +246,7 @@ export function HomeView({
             </CardDescription>
           </div>
           <Button
-            variant="primary"
+            variant="secondary"
             size="sm"
             loading={previewLoading}
             onClick={() => void handleRunPreview()}
@@ -285,7 +260,6 @@ export function HomeView({
           <div className="divide-y divide-border-hairline">
             {[0, 1, 2].map((i) => (
               <div key={i} className="flex items-center gap-4 px-5 py-3.5">
-                <Skeleton className="h-8 w-8 rounded-full" />
                 <Skeleton className="h-4 w-32" />
                 <Skeleton className="h-4 flex-1" />
                 <Skeleton className="h-5 w-20" />
@@ -310,25 +284,14 @@ export function HomeView({
                 email.summary_bullets && email.summary_bullets.length > 0
                   ? email.summary_bullets[0]
                   : email.summary;
-              const stripeClass =
-                email.bucket === "urgent"
-                  ? "bg-[#F43F5E]"
-                  : email.bucket === "interesting"
-                    ? "bg-[#635BFF]"
-                    : "bg-transparent";
               return (
                 <button
                   key={email.id}
                   type="button"
                   onClick={() => onInspectEmail(email)}
-                  className="group relative flex w-full items-center gap-3.5 px-5 py-3.5 text-left transition-colors hover:bg-elevated/60 cursor-pointer"
+                  className="group flex w-full items-center gap-4 px-5 py-3.5 text-left transition-colors hover:bg-elevated/60 cursor-pointer"
                 >
-                  <span
-                    className={`absolute bottom-0 left-0 top-0 w-[2.5px] ${stripeClass}`}
-                    aria-hidden="true"
-                  />
-                  <SenderAvatar sender={email.sender} />
-                  <div className="w-28 shrink-0 sm:w-36">
+                  <div className="w-32 shrink-0 sm:w-40">
                     <div className="truncate text-xs font-medium text-fg">
                       {formatSenderName(email.sender)}
                     </div>
@@ -339,7 +302,7 @@ export function HomeView({
                         {email.subject}
                       </span>
                       {email.action_needed ? (
-                        <span className="hidden shrink-0 rounded-md border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#B45309] dark:text-[#FBBF24] sm:inline">
+                        <span className="hidden shrink-0 rounded-md border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#D97706] dark:text-[#FBBF24] sm:inline">
                           {email.action_needed}
                         </span>
                       ) : null}
