@@ -1,12 +1,18 @@
 # MailSquish — API Reference
 
-All routes below are verified directly against `backend/app/main.py`.
+All routes below are verified directly against `backend/app/main.py` (`v2.1.0`) and `backend/app/routers/{auth,webhooks,cron,emails,settings}.py`.
 
 - **Direct Backend Base URL:** `https://your-backend.onrender.com` (local: `http://localhost:8000`)
-- **Via Vercel First-Party Proxy (`BACKEND_INTERNAL_URL` set):**
-  - `/api/*` → `/api/v1/*`
-  - `/auth/*` → `/auth/*`
-  - `/health` → `/health`
+- **Via Vercel First-Party Proxy (`BACKEND_INTERNAL_URL` set in `frontend/next.config.ts`):**
+  - `/api/v1/:path*` → `${BACKEND_INTERNAL_URL}/api/:path*`
+  - `/auth/:path*` → `${BACKEND_INTERNAL_URL}/auth/:path*`
+  - `/health` → `${BACKEND_INTERNAL_URL}/health`
+- **Response Header:** Every response includes `X-Request-ID` for structured JSON log correlation.
+- **Rate Limits (Redis Sliding Window):**
+  - Authenticated `/api/*`: **`60` / min / user** (`API_RATE_LIMIT_PER_MINUTE`)
+  - `POST /api/preview-recent`: **`10` / min / user** (`PREVIEW_RATE_LIMIT_PER_MINUTE`)
+  - `/auth/google` & `/auth/google/callback`: **`20` / min / IP** (`AUTH_RATE_LIMIT_PER_MINUTE`)
+  - Exceeded limits return `HTTP 429` with `Retry-After`.
 
 ---
 
@@ -37,17 +43,17 @@ Returns service readiness and active storage mode (no secrets exposed).
 
 ---
 
-## 2. Authentication
+## 2. Authentication (`routers/auth.py`)
 
 ### `GET /auth/google`
-Initiates Google OAuth 2.0 with `access_type=offline`, `prompt=consent`, and scopes `openid email profile https://www.googleapis.com/auth/gmail.modify`.
-- **Auth:** None
+Initiates Google OAuth 2.0 with `access_type=offline`, `prompt=consent`, `include_granted_scopes=true`, and scopes `openid email profile https://www.googleapis.com/auth/gmail.modify`.
+- **Auth:** None (IP rate-limited `20/min`)
 - **Response `302`:** Redirects to Google consent screen and sets `HttpOnly` cookie `oauth_state` (10-min TTL).
 
 ### `GET /auth/google/callback`
-Validates CSRF `oauth_state`, exchanges `code` for tokens, encrypts tokens with AES-256-GCM, upserts `users`, ensures the `MailSquish/Cleaned` label & `users.watch` (best-effort), clears `oauth_state`, and sets `mailsquish_session` (`HttpOnly`, 7-day TTL).
+Validates CSRF `oauth_state` via `hmac.compare_digest()`, exchanges `code` for tokens, preserves existing `refresh_token` if Google omits it on re-login, encrypts tokens with AES-256-GCM, upserts `users`, clears `gmail_needs_reconnect = FALSE`, ensures `MailSquish/Cleaned` label & `users.watch` (best-effort), clears `oauth_state`, and sets `mailsquish_session` (`HttpOnly`, HS256, 7-day TTL).
 - **Query params:** `code`, `state`, optional `error`
-- **Errors:** `400` on missing/mismatched `state` or OAuth error.
+- **Errors:** `400` on missing/mismatched `state` or OAuth error; `429` on IP rate limit.
 - **Response `302`:** Redirects to `${FRONTEND_URL}/`.
 
 ### `GET /auth/me`
@@ -61,6 +67,7 @@ Returns the authenticated user's profile and Product V2 preferences. Never retur
     "display_name": "Alex",
     "interests_prompt": "Job interviews, bank alerts, flight tickets",
     "gmail_connected": true,
+    "gmail_needs_reconnect": false,
     "telegram_connected": true,
     "watch_expires_at": "2026-12-28T03:17:00+00:00",
     "is_active": true,
@@ -98,12 +105,12 @@ Issues a signed session cookie for the seeded demo user. **Disabled (`404`) when
 
 ---
 
-## 3. Consumer Product & User APIs
+## 3. Consumer Product & User APIs (`routers/emails.py`, `routers/settings.py`)
 
-All routes in this section require a valid `mailsquish_session` cookie (`Depends(get_current_user)`). Every query is strictly scoped to the authenticated `user_id`.
+All routes in this section require a valid `mailsquish_session` cookie (`Depends(get_current_user)`). Every SQL query is strictly scoped to the authenticated `user_id`.
 
 ### `GET /api/overview`
-Returns summary counts, provider health, and the 25 most recent processed emails for the user.
+Returns SQL-aggregated counts (`COUNT(*) FILTER`), provider health, and the 25 most recent processed emails for the user.
 - **Response `200`:**
   ```json
   {
@@ -149,16 +156,16 @@ Lists processed emails for the authenticated user.
 - **Response `200`:** Array of `ProcessedEmailOut` objects.
 
 ### `POST /api/emails/{email_id}/move`
-Moves an email between `inbox` and `cleaned` via safe Gmail `messages.modify` (never deletes) and updates the database record.
-- **Request body:**
-  ```json
-  { "destination": "inbox" }
-  ```
-  *(Allowed values: `"inbox"` or `"cleaned"`)*
-- **Response `200`:** `{ "ok": true, "email": { ... } }` (`404` if email not found for this user).
+Moves an email between `inbox` and `cleaned` via safe Gmail `messages.modify` (with `401` token refresh retry; never deletes) and updates Postgres. Sets `gmail_needs_reconnect = TRUE` and returns `401` if Google revoked access.
+- **Request body:** `{ "destination": "inbox" }` *(Allowed: `"inbox"` or `"cleaned"`)*
+- **Response `200`:** `{ "ok": true, "email": { ... } }` (`404` if not found for this user).
+
+### `POST /api/processed-emails/{processed_id}/rescue`
+Legacy rescue endpoint: moves the email back to Gmail `INBOX` (with `401` token refresh retry), upserts a `super_important` sender rule, and sets `user_override = "super_important"`.
+- **Response `200`:** `{ "ok": true, "email": { ... }, "rule": { ... } }`
 
 ### `PUT /api/settings`
-Partially or fully updates user preferences. Accepts `interests_prompt` (and alias `interest_prompt`). `work_domain` accepts comma-separated domains (normalized, deduplicated, up to 15 domains, max 500 chars).
+Partially or fully updates user preferences. Accepts `interests_prompt` (and alias `interest_prompt`). `work_domain` accepts comma-separated domains (normalized, deduplicated, up to 15 domains).
 - **Request body (all fields optional):**
   ```json
   {
@@ -182,19 +189,18 @@ Partially or fully updates user preferences. Accepts `interests_prompt` (and ali
     "quiet_end_hour": 8
   }
   ```
-- **Response `200`:** Updated safe user object (same shape as `GET /auth/me`). Returns `400` for invalid IANA timezone identifiers.
+- **Response `200`:** Updated safe user object (`400` on invalid IANA timezone).
+
+### `GET /api/settings/interests` · `PUT /api/settings/interests`
+Legacy single-field read/update for `interests_prompt`.
 
 ### `POST /api/pause`
 Pauses or resumes inbox sorting and notifications.
-- **Request body:**
-  ```json
-  { "mode": "1h" }
-  ```
-  *(Allowed values: `"1h"`, `"tomorrow"` [8:00 AM next day in user's timezone], `"indefinite"`, `"resume"`)*
+- **Request body:** `{ "mode": "1h" }` *(Allowed: `"1h"`, `"tomorrow"` [8:00 AM local], `"indefinite"`, `"resume"`)*
 - **Response `200`:** Updated safe user object.
 
 ### `POST /api/preview-recent`
-Strictly **read-only** dry run across the latest 5 Gmail Inbox messages (or 5 realistic samples when in `DEMO_MODE` / disconnected). Performs zero database writes, zero Gmail label changes, and zero Telegram alerts.
+Strictly **read-only** dry run across the latest 5 Gmail Inbox messages (or 5 realistic samples when in `DEMO_MODE` / disconnected). Performs zero database writes, zero Gmail label changes, and zero Telegram alerts. Rate-limited to `10/min/user`.
 - **Response `200`:**
   ```json
   {
@@ -210,7 +216,7 @@ Strictly **read-only** dry run across the latest 5 Gmail Inbox messages (or 5 re
         "summary": "Newsletter or automated update: Issue #42",
         "summary_bullets": ["Routine mailing list or bulk update."],
         "action_needed": null,
-        "reason": "This came from a mailing list with an unsubscribe link.",
+        "reason": "Marked as bulk automated mail (bulk).",
         "would_clean": true,
         "safe_mode": true
       }
@@ -223,7 +229,7 @@ Lists all 4-tier sender/domain rules for the authenticated user.
 - **Response `200`:** Array of `{ id, pattern, pattern_type, action, label, created_at }`.
 
 ### `POST /api/rules`
-Upserts a 4-tier People & Companies rule and invalidates the user's Redis rule cache. Leading `@` is stripped automatically. Legacy `vip`/`mute` inputs normalize to `super_important`/`always_skip`.
+Upserts a 4-tier People & Companies rule and invalidates the user's Redis rule cache. Leading `@` is stripped automatically; legacy `vip`/`mute` normalize to `super_important`/`always_skip`.
 - **Request body:**
   ```json
   {
@@ -233,7 +239,6 @@ Upserts a 4-tier People & Companies rule and invalidates the user's Redis rule c
     "label": "My Team"
   }
   ```
-  *(`pattern_type`: `"email" | "domain"`; `action`: `"super_important" | "keep_inbox" | "daily_summary" | "always_skip"`)*
 - **Response `200`:** Created/updated rule object.
 
 ### `DELETE /api/rules/{rule_id}`
@@ -241,58 +246,63 @@ Deletes a rule owned by the authenticated user and invalidates the Redis rule ca
 - **Response `200`:** `{ "deleted": true }` (`404` if not found for this user).
 
 ### `GET /api/telegram/link-url`
-Creates a 15-minute single-use deep-link token in Redis and returns a 1-click Telegram URL (`https://t.me/<bot>?start=<token>`).
+Creates a 15-minute single-use cryptographically random token (`secrets.token_urlsafe(24)`) in Redis and returns a 1-click Telegram deep link (`https://t.me/<bot>?start=<token>`).
 - **Response `200`:**
   ```json
   {
-    "url": "https://t.me/your_bot?start=abc123",
+    "url": "https://t.me/your_bot?start=abc123...",
     "bot_username": "your_bot",
-    "command": "/start user@example.com",
     "expires_in_seconds": 900
   }
   ```
 
----
-
-## 4. Compatibility, Sandbox & Ops APIs
-
-Authenticated via `mailsquish_session` cookie (retained for backward compatibility, testing, and ops inspection):
-
-| Method & Path | Purpose |
-| --- | --- |
-| `POST /api/simulate-email` | Injects a preset (`bank_alert`, `recruiter_interview`, `saas_newsletter`, `prompt_injection`) or custom email through the real queue + pipeline. |
-| `POST /api/processed-emails/{processed_id}/rescue` | Legacy helper mapping to `super_important` sender rule + inbox override. |
-| `GET /api/settings/interests` · `PUT /api/settings/interests` | Legacy single-field read/update for `interests_prompt`. |
-| `GET /api/router/health` | Returns per-provider circuit breaker status (`CLOSED` / `OPEN` / `HALF_OPEN`), failure counts, and model IDs. |
-| `POST /api/router/reset` | Resets all provider circuits back to `CLOSED`. |
+### `GET /api/router/health`
+Returns per-provider circuit breaker status (`CLOSED` / `OPEN` / `HALF_OPEN`), consecutive failure counts, retry-after cooldown, and configured model IDs.
 
 ---
 
-## 5. Webhooks & Internal Crons
+## 4. Demo-Only Sandbox Route
+
+### `POST /api/simulate-email`
+Injects a preset (`bank_alert`, `recruiter_interview`, `saas_newsletter`, `prompt_injection`) or custom email through the real queue + pipeline using tenant-scoped `process_job_by_id(job_id, user_id)`.
+- **Auth:** Session cookie (**Disabled — returns `404` when `DEMO_MODE=false`**)
+
+---
+
+## 5. Webhooks (`routers/webhooks.py`)
 
 ### `POST /webhooks/gmail`
 Google Cloud Pub/Sub push receiver.
-- **Auth:** `Authorization: Bearer <OIDC JWT>` verified via Google `tokeninfo` (bypassed only when `DEMO_MODE=true`).
+- **Auth:** `Authorization: Bearer <OIDC JWT>` verified **locally** via cached RS256 Google JWKS (`PyJWKClient` in `asyncio.to_thread()`; bypassed only when `DEMO_MODE=true`).
+- **Behavior:** Acquires token-owned Lua lock (`lock:sync:{user_id}`, TTL `20s`), loops up to 3 passes while `sync:dirty:{user_id}` is set, calls paginated `history.list` (up to `20` pages; `404` fallback to `messages.list(q="newer_than:1d", maxResults=25)`), atomically enqueues jobs + updates cursor, and calls `notify_worker()`.
 - **Body:** `{ "message": { "data": "<base64url JSON with emailAddress, historyId>" }, "subscription": "..." }`
 - **Response `200`:** `{ "status": "accepted" | "coalesced" | "ignored", "enqueued": 2, "used_fallback": false, "history_id": "..." }`
 
 ### `POST /webhooks/telegram`
-Receives Telegram `/start <token|email>` linking messages and inline feedback callbacks (`fb:not_imp:{msg_id}`, `fb:skip:{msg_id}`, plus legacy `fb:vip:`, `fb:mute:`, `fb:wrong:`).
-- **Auth:** `X-Telegram-Bot-Api-Secret-Token` header matching `TELEGRAM_WEBHOOK_SECRET` (bypassed only when `DEMO_MODE=true`).
+Receives Telegram `/start <single-use-token>` linking messages (raw email arguments are explicitly rejected) and inline feedback callbacks (`fb:not_imp:{msg_id}`, `fb:skip:{msg_id}`, plus legacy `fb:vip:`, `fb:mute:`, `fb:wrong:`).
+- **Auth:** Constant-time `X-Telegram-Bot-Api-Secret-Token` matching `TELEGRAM_WEBHOOK_SECRET` (fails closed when `DEMO_MODE=false`).
+- **Ownership:** Callbacks require `callback_query.message.chat.id` and resolve the owner strictly by `telegram_chat_id` before scoped lookup (returns `{"ok": false, "error": "unauthorized"}` on mismatch).
 - **Response `200`:** `{ "ok": true, ... }`
 
+---
+
+## 6. Internal Cron & Admin Endpoints (`routers/cron.py`)
+
+All routes below strictly require **`X-Cron-Secret`** verified with constant-time `hmac.compare_digest()` (`403` on missing/wrong secret; fails closed when `DEMO_MODE=false`):
+
 ### `POST /internal/cron/renew-watches`
-Renews active Gmail Pub/Sub watches where `watch_expires_at <= NOW() + INTERVAL '48 hours'`.
-- **Auth:** `X-Cron-Secret` header matching `CRON_SECRET`.
+Renews active Gmail Pub/Sub watches where `watch_expires_at <= NOW() + INTERVAL '48 hours'` **or** `watch_expires_at IS NULL AND oauth_token_enc IS NOT NULL`. Marks `gmail_needs_reconnect = TRUE` on permanent `invalid_grant`.
 - **Response `200`:** `{ "checked": 2, "renewed": 1, "renewed_user_ids": ["..."], "failed": [] }`
+
+### `POST /internal/cron/drain-queue`
+Runs the stuck-job visibility-timeout reaper (`reclaim_stale_jobs`) first, then drains up to `max_jobs` (`1`–`100`, default `25`) pending jobs.
+- **Response `200`:** `{ "reclaimed": 0, "drained": 3 }`
 
 ### `POST /internal/cron/daily-digest`
 Sends one Telegram **Daily Brief** to each active, unpaused user whose local hour equals `digest_hour` (and whose `last_digest_sent_at` is null or > 20 hours ago), then marks included rows `included_in_digest = true`.
-- **Auth:** `X-Cron-Secret` header matching `CRON_SECRET`.
-- **Query params:** optional `force=true` (for manual smoke testing).
+- **Query params:** optional `force=true`
 - **Response `200`:** `{ "checked": 2, "sent": 1, "skipped": 1, "sent_user_ids": ["..."] }`
 
-### `POST /internal/cron/drain-queue`
-Drains up to `max_jobs` (`1`–`100`, default `25`) pending jobs on demand.
-- **Auth:** `X-Cron-Secret` header matching `CRON_SECRET`.
-- **Response `200`:** `{ "drained": 3 }`
+### `POST /api/router/reset` *(Admin Only)*
+Resets all LLM provider circuit breakers back to `CLOSED`. Rejects regular user session cookies (`403`).
+- **Response `200`:** `{ "ok": true, "providers": [...] }`
