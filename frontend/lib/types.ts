@@ -78,6 +78,7 @@ export interface AuthUser {
   display_name: string;
   interests_prompt: string;
   gmail_connected: boolean;
+  gmail_needs_reconnect?: boolean;
   telegram_connected: boolean;
   is_active: boolean;
   safe_mode: boolean;

@@ -87,8 +87,15 @@ class Settings(BaseSettings):
     run_embedded_worker: bool = False
     worker_concurrency: int = 4
     worker_poll_interval_seconds: float = 0.25
+    worker_idle_poll_seconds: float = 30.0
     worker_max_attempts: int = 5
+    worker_stale_job_seconds: int = 300
     classification_archive_threshold: float = 0.80
+
+    # Rate limiting (Redis sliding window)
+    api_rate_limit_per_minute: int = 60
+    preview_rate_limit_per_minute: int = 10
+    auth_rate_limit_per_minute: int = 20
 
     @property
     def cors_origins(self) -> List[str]:
@@ -138,6 +145,28 @@ class Settings(BaseSettings):
                 )
             return _EPHEMERAL_DEMO_SESSION_SECRET
         return raw
+
+    def validate_production_secrets(self) -> None:
+        """Fail closed at startup if required production secrets are missing."""
+        if self.demo_mode:
+            return
+        missing: List[str] = []
+        if not self.token_encryption_key.strip():
+            missing.append("TOKEN_ENCRYPTION_KEY")
+        else:
+            # Also validate exact 32-byte key length at startup
+            self.resolved_encryption_key()
+        if not self.session_secret.strip():
+            missing.append("SESSION_SECRET")
+        if not self.cron_secret.strip():
+            missing.append("CRON_SECRET")
+        if self.telegram_bot_token.strip() and not self.telegram_webhook_secret.strip():
+            missing.append("TELEGRAM_WEBHOOK_SECRET")
+        if missing:
+            raise RuntimeError(
+                "Missing required production secrets when DEMO_MODE=false: "
+                + ", ".join(missing)
+            )
 
 
 @lru_cache(maxsize=1)

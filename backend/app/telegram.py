@@ -196,13 +196,21 @@ class TelegramNotifier:
 async def handle_telegram_callback(
     callback_data: str,
     store: Any,
+    chat_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Process inline button callbacks for Product V2 and legacy alerts.
+    """Process inline button callbacks with strict ``chat_id`` -> ``user_id`` ownership verification.
 
     Supports:
     - New: ``fb:not_imp:{msg_id}``, ``fb:skip:{msg_id}``
     - Legacy: ``fb:vip:{msg_id}``, ``fb:mute:{msg_id}``, ``fb:wrong:{msg_id}``
     """
+    if chat_id is None or not str(chat_id).strip():
+        return {"ok": False, "error": "unauthorized"}
+
+    owner = await store.get_user_by_telegram_chat_id(str(chat_id))
+    if not owner:
+        return {"ok": False, "error": "unauthorized"}
+
     parts = callback_data.strip().split(":", 2)
     if len(parts) != 3 or parts[0] != "fb":
         return {"ok": False, "error": "Invalid callback_data format"}
@@ -211,11 +219,14 @@ async def handle_telegram_callback(
     if action not in ("vip", "mute", "wrong", "not_imp", "skip"):
         return {"ok": False, "error": f"Unknown feedback action: {action}"}
 
-    processed = await store.get_processed_by_message_id(gmail_message_id)
+    # Scope strictly to the verified Telegram owner's user_id (never global lookup)
+    processed = await store.get_processed_by_message_id(
+        gmail_message_id, user_id=owner["id"]
+    )
     if not processed:
-        return {"ok": False, "error": f"Processed email not found: {gmail_message_id}"}
+        return {"ok": False, "error": "unauthorized"}
 
-    user_id = processed["user_id"]
+    user_id = owner["id"]
     sender_email, _ = extract_email_and_domain(processed["sender"])
 
     rule = None

@@ -1,7 +1,8 @@
-"""Security primitives: AES-256-GCM encryption, signed HttpOnly sessions, and Pub/Sub OIDC verification."""
+"""Security primitives: AES-256-GCM encryption, signed HttpOnly sessions, and local JWKS Pub/Sub OIDC verification."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -12,6 +13,7 @@ import httpx
 import jwt
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from jwt import PyJWKClient
 
 from app.config import Settings
 
@@ -24,6 +26,21 @@ SESSION_COOKIE_NAME = "mailsquish_session"
 OAUTH_STATE_COOKIE_NAME = "oauth_state"
 SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60  # 7 days
 OAUTH_STATE_MAX_AGE_SECONDS = 10 * 60  # 10 minutes
+
+# Cached Google OAuth2 JWKS client (1-hour key cache; zero HTTP calls on cache hits)
+GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+_google_jwk_client: Optional[PyJWKClient] = None
+
+
+def _get_google_jwk_client() -> PyJWKClient:
+    global _google_jwk_client
+    if _google_jwk_client is None:
+        _google_jwk_client = PyJWKClient(
+            GOOGLE_JWKS_URL,
+            cache_keys=True,
+            lifespan=3600,
+        )
+    return _google_jwk_client
 
 
 def encrypt_token(plaintext: str, key: bytes) -> bytes:
@@ -118,7 +135,7 @@ def verify_session_token(token: Optional[str], settings: Settings) -> Dict[str, 
 
 
 # =============================================================================
-# Google Cloud Pub/Sub OIDC Push JWT Verification
+# Google Cloud Pub/Sub OIDC Push JWT Verification (Local RS256 JWKS)
 # =============================================================================
 
 class OIDCVerificationError(Exception):
@@ -130,17 +147,38 @@ def _b64url_decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
+def _verify_oidc_jwt_sync(
+    token: str,
+    settings: Settings,
+    jwk_client: PyJWKClient,
+) -> Dict[str, Any]:
+    signing_key = jwk_client.get_signing_key_from_jwt(token)
+    decode_options = {"require": ["exp", "iss"]}
+    decode_kwargs: Dict[str, Any] = {
+        "algorithms": ["RS256"],
+        "issuer": ["https://accounts.google.com", "accounts.google.com"],
+        "options": decode_options,
+    }
+    if settings.google_pubsub_audience:
+        decode_kwargs["audience"] = settings.google_pubsub_audience
+    else:
+        decode_kwargs["options"] = {**decode_options, "verify_aud": False}
+
+    claims = jwt.decode(token, signing_key.key, **decode_kwargs)
+    return dict(claims)
+
+
 async def verify_pubsub_oidc(
     authorization_header: Optional[str],
     settings: Settings,
     http_client: Optional[httpx.AsyncClient] = None,
+    jwk_client: Optional[PyJWKClient] = None,
 ) -> Dict[str, Any]:
-    """Verify Google Cloud Pub/Sub push OIDC Bearer JWT.
+    """Verify Google Cloud Pub/Sub push OIDC Bearer JWT locally via cached JWKS (RS256).
 
     Bypassed ONLY when ``settings.demo_mode`` is ``True``.
-    In production, validates the token against Google's tokeninfo endpoint
-    and enforces ``aud``, ``iss``, ``email``, and ``exp`` claims.
     """
+    del http_client  # kept for backward-compatible call signature
     if settings.demo_mode:
         return {"demo_bypass": True, "email": "demo@mailsquish.local"}
 
@@ -151,23 +189,13 @@ async def verify_pubsub_oidc(
     if not token or token.count(".") != 2:
         raise OIDCVerificationError("Invalid JWT structure")
 
-    close_client = False
-    client = http_client
-    if client is None:
-        client = httpx.AsyncClient(timeout=5.0)
-        close_client = True
-
+    client = jwk_client or _get_google_jwk_client()
     try:
-        resp = await client.get(
-            "https://oauth2.googleapis.com/tokeninfo",
-            params={"id_token": token},
-        )
-        if resp.status_code != 200:
-            raise OIDCVerificationError(f"OIDC tokeninfo rejected token (HTTP {resp.status_code})")
-        claims = resp.json()
-    finally:
-        if close_client:
-            await client.aclose()
+        claims = await asyncio.to_thread(_verify_oidc_jwt_sync, token, settings, client)
+    except jwt.PyJWTError as exc:
+        raise OIDCVerificationError(f"OIDC JWT verification failed: {exc}") from exc
+    except Exception as exc:
+        raise OIDCVerificationError(f"OIDC JWKS verification error: {exc}") from exc
 
     issuer = claims.get("iss", "")
     if issuer not in ("https://accounts.google.com", "accounts.google.com"):
@@ -184,7 +212,9 @@ async def verify_pubsub_oidc(
     if settings.google_pubsub_service_account:
         if claims.get("email") != settings.google_pubsub_service_account:
             raise OIDCVerificationError("OIDC service account email mismatch")
-        if str(claims.get("email_verified", "false")).lower() != "true":
+        if claims.get("email_verified") is not True and str(
+            claims.get("email_verified", "false")
+        ).lower() != "true":
             raise OIDCVerificationError("OIDC service account email not verified")
 
     return claims

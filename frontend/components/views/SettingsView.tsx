@@ -417,14 +417,14 @@ export function SettingsView({
                 </div>
               </div>
             </div>
-            {user.gmail_connected ? (
+            {user.gmail_connected && !user.gmail_needs_reconnect ? (
               <Badge variant="healthy">
                 <Check className="h-3 w-3" />
                 Connected
               </Badge>
             ) : (
               <Button variant="primary" size="sm" onClick={handleConnectGoogle}>
-                Connect Google
+                {user.gmail_needs_reconnect ? "Reconnect Gmail" : "Connect Google"}
                 <ArrowRight className="h-3.5 w-3.5" />
               </Button>
             )}

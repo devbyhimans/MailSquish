@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -29,6 +30,56 @@ AUTOMATED_PREFIXES = (
     "donotreply@",
 )
 
+# High-signal ATS / recruiting / coding-assessment domains that frequently carry List-Unsubscribe
+HIGH_SIGNAL_SENDER_DOMAINS = (
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "workday.com",
+    "myworkday.com",
+    "smartrecruiters.com",
+    "icims.com",
+    "hackerrank.com",
+    "codility.com",
+    "github.com",
+    "atlassian.net",
+)
+
+HIGH_SIGNAL_SUBJECT_TERMS = (
+    "interview",
+    "offer",
+    "assessment",
+    "otp",
+    "verification code",
+    "security alert",
+    "sign-in",
+    "flight",
+    "boarding pass",
+)
+
+
+def _is_high_signal_email(
+    email: EmailPayload, user: Optional[Dict[str, Any]] = None
+) -> bool:
+    _, sender_domain = extract_email_and_domain(email.sender)
+    if any(
+        sender_domain == d or sender_domain.endswith("." + d)
+        for d in HIGH_SIGNAL_SENDER_DOMAINS
+    ):
+        return True
+    subject_low = (email.subject or "").lower()
+    if any(term in subject_low for term in HIGH_SIGNAL_SUBJECT_TERMS):
+        return True
+    if user is not None:
+        work_domains = _parse_work_domains(user.get("work_domain"))
+        if any(sender_domain == d or sender_domain.endswith("." + d) for d in work_domains):
+            return True
+        if _check_keyword_booster(
+            email.subject or "", "", list(user.get("keyword_boosters") or [])
+        ):
+            return True
+    return False
+
 
 def _match_sender_rule(sender: str, rules: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Match a sender address against cached 4-tier sender_rules (exact email first, then domain)."""
@@ -47,16 +98,24 @@ def _match_sender_rule(sender: str, rules: List[Dict[str, Any]]) -> Optional[Dic
     return domain_match
 
 
-def _check_bulk_headers(headers: Dict[str, str]) -> Optional[str]:
-    """Check deterministic RFC bulk/automated email headers."""
+def _check_bulk_headers(
+    headers: Dict[str, str],
+    email: Optional[EmailPayload] = None,
+    user: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Check deterministic RFC bulk/automated headers WITHOUT blindly dropping ATS/high-signal mail."""
     lower = {k.lower(): str(v).strip().lower() for k, v in (headers or {}).items()}
-    if lower.get("list-unsubscribe"):
-        return "This came from a mailing list with an unsubscribe link."
+    if email is not None and _is_high_signal_email(email, user):
+        return None
     if lower.get("precedence") in ("bulk", "list", "junk"):
         return f"Marked as bulk automated mail ({lower['precedence']})."
     auto_submitted = lower.get("auto-submitted", "")
     if auto_submitted and auto_submitted != "no":
         return "This is an automated system notification."
+    # List-Unsubscribe alone is passed as metadata to Stage 2 unless combined with bulk Precedence
+    # (prevents false positives on recruiter ATS invites, Jira/GitHub alerts, and flight reminders).
+    if lower.get("list-unsubscribe") and email is None:
+        return "This came from a mailing list with an unsubscribe link."
     return None
 
 
@@ -256,8 +315,8 @@ async def run_stage1_filter(
             "_send_instant_alert": False,
         }
 
-    # Bulk header check (0 LLM cost)
-    bulk_reason = _check_bulk_headers(email.headers)
+    # Bulk header check (0 LLM cost, protects high-signal/ATS/recruiting mail)
+    bulk_reason = _check_bulk_headers(email.headers, email=email, user=user)
     if bulk_reason:
         latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
         return {
@@ -292,8 +351,9 @@ async def process_email_pipeline(
     """Run Product V2 triage pipeline: Pause -> Rules -> Work Domain -> Keywords -> LLM -> Safe Action -> Alert."""
     user_id = user["id"]
     raw_body = email.body_html or email.body_text or email.snippet
-    clean_body = sanitize_email_text(raw_body)
-    snippet = email.snippet or strip_html_and_hidden(raw_body)[:180]
+    # Offload HTML sanitization off the asyncio event loop so large emails never stall concurrent tasks
+    clean_body = await asyncio.to_thread(sanitize_email_text, raw_body)
+    snippet = email.snippet or (await asyncio.to_thread(strip_html_and_hidden, raw_body))[:180]
     safe_mode = bool(user.get("safe_mode", True))
     clean_action = "labeled_safe_mode" if safe_mode else "moved_to_cleaned"
     category_prefs: Dict[str, str] = {
@@ -391,7 +451,9 @@ async def process_email_pipeline(
     # 6. Stage 2 Category-Guided LLM Classification
     if outcome is None:
         headers_low = _headers_lower(email.headers)
-        prompts = build_triage_prompts(
+        has_unsub = bool(headers_low.get("list-unsubscribe"))
+        prompts = await asyncio.to_thread(
+            build_triage_prompts,
             sender=email.sender,
             subject=email.subject,
             body=raw_body,
@@ -399,6 +461,7 @@ async def process_email_pipeline(
             category_prefs=category_prefs,
             to_header=headers_low.get("to", ""),
             cc_header=headers_low.get("cc", ""),
+            has_list_unsubscribe=has_unsub,
         )
         router_result = await llm_router.classify(
             system_prompt=prompts["system"],
@@ -510,13 +573,14 @@ async def process_email_pipeline(
         }
     )
 
-    # 9. Dispatch instant Telegram alert ONLY for Important / Super Important emails
+    # 9. Dispatch instant Telegram alert idempotently (ONLY for Important / Super Important emails)
     if (
         telegram_notifier is not None
         and send_instant_alert
         and saved["bucket"] == "urgent"
+        and saved.get("telegram_sent_at") is None
     ):
-        await telegram_notifier.send_triage_alert(
+        sent_ok = await telegram_notifier.send_triage_alert(
             chat_id=user.get("telegram_chat_id"),
             gmail_message_id=saved["gmail_message_id"],
             sender=saved["sender"],
@@ -527,5 +591,10 @@ async def process_email_pipeline(
             summary_bullets=saved.get("summary_bullets") or [],
             action_needed=saved.get("action_needed"),
         )
+        if sent_ok:
+            mark_fn = getattr(store, "mark_telegram_sent", None)
+            if mark_fn is not None:
+                await mark_fn(user_id, saved["gmail_message_id"])
+            saved["telegram_sent_at"] = datetime.now(timezone.utc)
 
     return saved

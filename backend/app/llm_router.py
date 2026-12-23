@@ -432,6 +432,15 @@ class LLMRouter:
                     errors.append(f"{provider.name}: circuit OPEN")
                     continue
 
+                probe_token: Optional[str] = None
+                if circuit.state == "HALF_OPEN":
+                    acquire_fn = getattr(self.store, "acquire_circuit_probe_lock", None)
+                    if acquire_fn is not None:
+                        probe_token = await acquire_fn(provider.name, ttl_seconds=15)
+                        if not probe_token:
+                            errors.append(f"{provider.name}: HALF_OPEN probe in progress")
+                            continue
+
                 t0 = time.perf_counter()
                 try:
                     raw_text = await provider.classify(system_prompt, user_prompt, client)
@@ -458,6 +467,11 @@ class LLMRouter:
                             threshold=self.settings.circuit_breaker_failure_threshold,
                             open_seconds=self.settings.circuit_breaker_open_seconds,
                         )
+                finally:
+                    if probe_token:
+                        release_fn = getattr(self.store, "release_circuit_probe_lock", None)
+                        if release_fn is not None:
+                            await release_fn(provider.name, probe_token)
         finally:
             if owns_client:
                 await client.aclose()

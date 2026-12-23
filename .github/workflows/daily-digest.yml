@@ -17,16 +17,12 @@ jobs:
         run: |
           BASE_URL="${APP_URL:-https://mailsquish.onrender.com}"
           BASE_URL="${BASE_URL%/}"
-
-          if [ -z "$CRON_SECRET" ]; then
-            echo "CRON_SECRET secret is not set in GitHub Actions."
-            exit 1
-          fi
+          test -n "$CRON_SECRET" || (echo "CRON_SECRET secret is not set in GitHub Actions." && exit 1)
 
           echo "Waking backend at $BASE_URL/health..."
           READY=0
           for i in $(seq 1 10); do
-            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 "$BASE_URL/health" || echo "000")
+            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 90 --retry 2 "$BASE_URL/health" || echo "000")
             echo "Attempt $i/10 -> HTTP $STATUS"
             if [ "$STATUS" = "200" ]; then
               READY=1
@@ -40,13 +36,8 @@ jobs:
             exit 1
           fi
 
-          echo "Triggering Daily Brief endpoint..."
-          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "$BASE_URL/internal/cron/daily-digest" \
-            -H "X-Cron-Secret: $CRON_SECRET" \
-            --max-time 30)
-          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-          BODY=$(echo "$RESPONSE" | sed '$d')
-          echo "Daily Brief response (HTTP $HTTP_CODE): $BODY"
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            exit 1
-          fi
+          RESPONSE=$(curl -sS -w "\nHTTP_CODE:%{http_code}" --max-time 90 --retry 2 \
+            -X POST "$BASE_URL/internal/cron/daily-digest" \
+            -H "X-Cron-Secret: $CRON_SECRET")
+          echo "$RESPONSE"
+          echo "$RESPONSE" | grep -q "HTTP_CODE:200"

@@ -112,6 +112,16 @@ class GmailInvalidGrantError(Exception):
     """Permanent OAuth error (revoked/expired refresh token). Moves job directly to DLQ."""
 
 
+class GmailRateLimitError(Exception):
+    """Retryable Gmail API quota/rate-limit error (HTTP 429 or 403 rateLimitExceeded)."""
+
+    def __init__(self, status_code: int, message: str, retry_after_seconds: float = 60.0) -> None:
+        super().__init__(f"Gmail rate limited (HTTP {status_code}): {message}")
+        self.status_code = status_code
+        self.message = message
+        self.retry_after_seconds = retry_after_seconds
+
+
 class GmailAPIError(Exception):
     """Transient or unexpected Gmail API failure."""
 
@@ -119,6 +129,16 @@ class GmailAPIError(Exception):
         super().__init__(f"Gmail API HTTP {status_code}: {message}")
         self.status_code = status_code
         self.message = message
+
+
+def _parse_gmail_retry_after(resp: httpx.Response, default_seconds: float = 60.0) -> float:
+    raw = resp.headers.get("Retry-After")
+    if not raw:
+        return default_seconds
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return default_seconds
 
 
 def _extract_body_from_payload(payload: Dict[str, Any]) -> Tuple[str, str]:
@@ -182,46 +202,83 @@ class GmailClient:
             if "invalid_grant" in body or "token has been expired or revoked" in body:
                 raise GmailInvalidGrantError(f"OAuth invalid_grant: {resp.text[:200]}")
 
+    @staticmethod
+    def _check_rate_limit(resp: httpx.Response) -> None:
+        if resp.status_code == 429:
+            raise GmailRateLimitError(
+                429,
+                resp.text[:200],
+                retry_after_seconds=_parse_gmail_retry_after(resp),
+            )
+        if resp.status_code == 403 and (
+            "ratelimitexceeded" in resp.text.lower()
+            or "userratelimitexceeded" in resp.text.lower()
+        ):
+            raise GmailRateLimitError(
+                403,
+                resp.text[:200],
+                retry_after_seconds=_parse_gmail_retry_after(resp),
+            )
+
     async def fetch_incremental_message_ids(
-        self, start_history_id: Optional[str], fallback_history_id: Optional[str] = None
+        self,
+        start_history_id: Optional[str],
+        fallback_history_id: Optional[str] = None,
+        max_pages: int = 20,
     ) -> Tuple[List[str], str, bool]:
-        """Fetch new message IDs via ``history.list`` with automatic HTTP 404 recovery.
+        """Fetch new message IDs via paginated ``history.list`` with automatic HTTP 404 recovery.
 
         Returns ``(message_ids, new_history_id, used_fallback)``.
+        Follows ``nextPageToken`` up to ``max_pages`` (default 20 pages / 2,000 history records).
         On HTTP 404 (stale cursor), recovers via ``messages.list(q="newer_than:1d", maxResults=25)``
         and resets the cursor to the latest history ID returned.
         """
         client = await self._get_client()
 
         if start_history_id:
-            resp = await client.get(
-                f"{GMAIL_API_BASE}/history",
-                headers=self._headers(),
-                params={
+            ids: List[str] = []
+            seen = set()
+            page_token: Optional[str] = None
+            new_cursor = str(fallback_history_id or start_history_id)
+            pages = 0
+
+            while pages < max_pages:
+                params: Dict[str, Any] = {
                     "startHistoryId": start_history_id,
                     "historyTypes": "messageAdded",
                     "maxResults": 100,
-                },
-            )
-            self._check_invalid_grant(resp)
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await client.get(
+                    f"{GMAIL_API_BASE}/history",
+                    headers=self._headers(),
+                    params=params,
+                )
+                self._check_invalid_grant(resp)
+                self._check_rate_limit(resp)
 
-            if resp.status_code == 200:
+                if resp.status_code == 404:
+                    ids = []
+                    break
+                if resp.status_code != 200:
+                    raise GmailAPIError(resp.status_code, resp.text[:300])
+
                 data = resp.json()
-                ids: List[str] = []
-                seen = set()
+                pages += 1
                 for record in data.get("history", []) or []:
                     for added in record.get("messagesAdded", []) or []:
                         mid = added.get("message", {}).get("id")
                         if mid and mid not in seen:
                             seen.add(mid)
                             ids.append(mid)
-                new_cursor = str(
-                    data.get("historyId") or fallback_history_id or start_history_id
-                )
+                if data.get("historyId"):
+                    new_cursor = str(data["historyId"])
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    return ids, new_cursor, False
+            else:
                 return ids, new_cursor, False
-
-            if resp.status_code != 404:
-                raise GmailAPIError(resp.status_code, resp.text[:300])
 
         # Fallback recovery for missing cursor or HTTP 404 stale historyId
         list_resp = await client.get(
@@ -230,6 +287,7 @@ class GmailClient:
             params={"q": "newer_than:1d", "maxResults": 25},
         )
         self._check_invalid_grant(list_resp)
+        self._check_rate_limit(list_resp)
         if list_resp.status_code != 200:
             raise GmailAPIError(list_resp.status_code, list_resp.text[:300])
 
@@ -257,6 +315,7 @@ class GmailClient:
             params={"format": "full"},
         )
         self._check_invalid_grant(resp)
+        self._check_rate_limit(resp)
         if resp.status_code != 200:
             raise GmailAPIError(resp.status_code, resp.text[:300])
 
@@ -320,6 +379,7 @@ class GmailClient:
             json={"addLabelIds": [label_id]},
         )
         self._check_invalid_grant(resp)
+        self._check_rate_limit(resp)
         if resp.status_code != 200:
             raise GmailAPIError(resp.status_code, resp.text[:300])
         return "labeled_safe_mode"
@@ -337,6 +397,7 @@ class GmailClient:
             json={"addLabelIds": [label_id], "removeLabelIds": ["INBOX"]},
         )
         self._check_invalid_grant(resp)
+        self._check_rate_limit(resp)
         if resp.status_code != 200:
             raise GmailAPIError(resp.status_code, resp.text[:300])
         return "moved_to_cleaned"
@@ -397,6 +458,7 @@ class GmailClient:
             json={"topicName": topic_name, "labelIds": ["INBOX"]},
         )
         self._check_invalid_grant(resp)
+        self._check_rate_limit(resp)
         if resp.status_code != 200:
             raise GmailAPIError(resp.status_code, resp.text[:300])
         data = resp.json()

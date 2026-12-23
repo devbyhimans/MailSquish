@@ -68,7 +68,10 @@ async def test_01_pubsub_idempotency(test_settings: Settings, store: InMemoryDem
         gmail_message_id="msg-dup-001",
         sender="news@bulk.example",
         subject="Daily Digest",
-        headers={"List-Unsubscribe": "<mailto:unsub@bulk.example>"},
+        headers={
+            "List-Unsubscribe": "<mailto:unsub@bulk.example>",
+            "Precedence": "bulk",
+        },
     )
     await process_email_pipeline(
         email=email_payload,
@@ -208,7 +211,10 @@ async def test_04_stage1_deterministic_filter(test_settings: Settings, store: In
             gmail_message_id="s1-unsub",
             sender="list@news.org",
             subject="Weekly Newsletter",
-            headers={"List-Unsubscribe": "<https://news.org/unsub>"},
+            headers={
+                "List-Unsubscribe": "<https://news.org/unsub>",
+                "Precedence": "bulk",
+            },
         ),
         EmailPayload(
             gmail_message_id="s1-bulk",
@@ -449,7 +455,7 @@ async def test_08_token_encryption_security(test_settings: Settings, store: InMe
 @pytest.mark.asyncio
 async def test_09_telegram_feedback_loop(test_settings: Settings, store: InMemoryDemoStore):
     """POST /webhooks/telegram with fb:mute:{msg_id} upserts sender_rules, clears Redis cache, sets user_override."""
-    user = await store.create_user(email="frank@example.com")
+    user = await store.create_user(email="frank@example.com", telegram_chat_id="444555")
     await store.save_processed_email(
         {
             "user_id": user["id"],
@@ -478,6 +484,7 @@ async def test_09_telegram_feedback_loop(test_settings: Settings, store: InMemor
                 "callback_query": {
                     "id": "cbq-1",
                     "data": "fb:mute:tg-msg-42",
+                    "message": {"chat": {"id": 444555}},
                 },
             },
         )
@@ -546,7 +553,7 @@ async def test_10_watch_renewal_and_safety_guards(
 
     # Hard negative constraint check: NEVER call messages.delete or hardcode model IDs
     app_dir = Path(__file__).resolve().parent.parent / "app"
-    for py_file in app_dir.glob("*.py"):
+    for py_file in app_dir.rglob("*.py"):
         src = py_file.read_text(encoding="utf-8")
         assert "/delete" not in src, f"Forbidden delete endpoint found in {py_file.name}"
         assert "client.delete(" not in src, f"Forbidden HTTP delete call found in {py_file.name}"
@@ -581,7 +588,7 @@ async def test_11_unauthenticated_api_rejected(
             await client.post("/api/simulate-email", json={"preset": "saas_newsletter"})
         ).status_code == 401
         assert (await client.get("/api/router/health")).status_code == 401
-        assert (await client.post("/api/router/reset")).status_code == 401
+        assert (await client.post("/api/router/reset")).status_code == 403
         assert (await client.get("/auth/me")).status_code == 401
         # demo-login must return 404 when DEMO_MODE=false
         assert (await client.post("/auth/demo-login")).status_code == 404
@@ -628,31 +635,35 @@ async def test_12_multi_tenant_isolation(
     app = create_app(settings_override=cfg, store_override=store)
     app.state.llm_router = LLMRouter(settings=cfg, store=store)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        cookies={SESSION_COOKIE_NAME: tok_b},
+    ) as client_b:
         # User B sees 0 of Alice's emails, rules, or pending jobs
-        ov_b = await client.get("/api/overview", cookies={SESSION_COOKIE_NAME: tok_b})
+        ov_b = await client_b.get("/api/overview")
         assert ov_b.status_code == 200
         assert ov_b.json()["total_processed"] == 0
         assert ov_b.json()["pending_jobs"] == 0
 
-        rules_b = await client.get("/api/rules", cookies={SESSION_COOKIE_NAME: tok_b})
+        rules_b = await client_b.get("/api/rules")
         assert rules_b.status_code == 200
         assert rules_b.json() == []
 
         # User B CANNOT delete Alice's rule or rescue Alice's email
-        del_b = await client.delete(
-            f"/api/rules/{rule_a['id']}", cookies={SESSION_COOKIE_NAME: tok_b}
-        )
+        del_b = await client_b.delete(f"/api/rules/{rule_a['id']}")
         assert del_b.status_code == 404
 
-        rescue_b = await client.post(
-            f"/api/processed-emails/{email_a['id']}/rescue",
-            cookies={SESSION_COOKIE_NAME: tok_b},
-        )
+        rescue_b = await client_b.post(f"/api/processed-emails/{email_a['id']}/rescue")
         assert rescue_b.status_code == 404
 
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        cookies={SESSION_COOKIE_NAME: tok_a},
+    ) as client_a:
         # User A still sees her own email, pending job, and rule
-        ov_a = await client.get("/api/overview", cookies={SESSION_COOKIE_NAME: tok_a})
+        ov_a = await client_a.get("/api/overview")
         assert ov_a.status_code == 200
         assert ov_a.json()["total_processed"] == 1
         assert ov_a.json()["pending_jobs"] == 1
@@ -719,9 +730,9 @@ async def test_13_oauth_state_csrf_and_cookie_flags(
             mock.get("https://gmail.googleapis.com/gmail/v1/users/me/labels").mock(
                 return_value=httpx.Response(200, json={"labels": [{"id": "L1", "name": "AI/Filtered"}]})
             )
+            client.cookies.set(OAUTH_STATE_COOKIE_NAME, state)
             cb_resp = await client.get(
                 f"/auth/google/callback?code=valid-code&state={state}",
-                cookies={OAUTH_STATE_COOKIE_NAME: state},
                 follow_redirects=False,
             )
 
@@ -809,7 +820,7 @@ async def test_15_token_refresh_and_telegram_start(
     assert bundle["access_token"] == "fresh-tok-999"
     assert bundle["refresh_token"] == "live-ref"
 
-    # Test Telegram /start <email> linking
+    # Raw /start <email> MUST be rejected (no account takeover allowed)
     app = create_app(settings_override=cfg, store_override=store)
     app.state.llm_router = LLMRouter(settings=cfg, store=store)
     with respx.mock() as mock:
@@ -828,12 +839,12 @@ async def test_15_token_refresh_and_telegram_start(
                 },
             )
     assert resp.status_code == 200
-    assert resp.json()["linked"] is True
+    assert resp.json()["linked"] is False
     after_tg = await store.get_user_by_id(user["id"])
     assert after_tg is not None
-    assert after_tg["telegram_chat_id"] == "987654321"
+    assert after_tg["telegram_chat_id"] is None
 
-    # Also test 1-click Telegram deep-link token flow (no @ or . in start payload)
+    # 1-click Telegram deep-link single-use token flow succeeds (no @ or . in start payload)
     from urllib.parse import parse_qs, urlparse
     from app.security import SESSION_COOKIE_NAME, create_session_token
 
@@ -845,10 +856,12 @@ async def test_15_token_refresh_and_telegram_start(
         mock.post(f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage").mock(
             return_value=httpx.Response(200, json={"ok": True})
         )
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            link_resp = await client.get(
-                "/api/telegram/link-url", cookies={SESSION_COOKIE_NAME: tok}
-            )
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            cookies={SESSION_COOKIE_NAME: tok},
+        ) as client:
+            link_resp = await client.get("/api/telegram/link-url")
             assert link_resp.status_code == 200
             deep_url = link_resp.json()["url"]
             assert deep_url.startswith("https://t.me/test_ms_bot?start=")
@@ -1014,7 +1027,10 @@ async def test_18_safe_mode_vs_auto_clean(test_settings: Settings, store: InMemo
         gmail_message_id="t18-safe",
         sender="news@digest.example",
         subject="Issue 10",
-        headers={"List-Unsubscribe": "<mailto:u@digest.example>"},
+        headers={
+            "List-Unsubscribe": "<mailto:u@digest.example>",
+            "Precedence": "bulk",
+        },
     )
 
     recorded_modifies = []
@@ -1229,10 +1245,12 @@ async def test_21_preview_recent_is_readonly(
     app = create_app(settings_override=cfg, store_override=store)
     app.state.llm_router = LLMRouter(settings=cfg, store=store)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post(
-            "/api/preview-recent", cookies={SESSION_COOKIE_NAME: tok}
-        )
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        cookies={SESSION_COOKIE_NAME: tok},
+    ) as client:
+        resp = await client.post("/api/preview-recent")
 
     assert resp.status_code == 200
     data = resp.json()
@@ -1241,3 +1259,490 @@ async def test_21_preview_recent_is_readonly(
     # Verify strictly read-only: zero jobs, zero processed emails saved
     assert await store.list_jobs(user_id=user["id"]) == []
     assert await store.list_processed_emails(user["id"]) == []
+
+
+# =============================================================================
+# Test 22 — Telegram /start <email> Account Takeover Rejected
+# =============================================================================
+@pytest.mark.asyncio
+async def test_22_telegram_raw_email_rejected(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Attacker sending /start victim@example.com cannot hijack or link victim's account."""
+    victim = await store.create_user(email="victim@example.com", telegram_chat_id=None)
+    cfg = test_settings.model_copy(
+        update={"frontend_url": "https://app.mailsquish.test"}
+    )
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    replies = []
+    with respx.mock() as mock:
+        mock.post(
+            f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage"
+        ).mock(
+            side_effect=lambda req: (
+                replies.append(json.loads(req.content)),
+                httpx.Response(200, json={"ok": True}),
+            )[1]
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/webhooks/telegram",
+                json={
+                    "update_id": 2201,
+                    "message": {
+                        "chat": {"id": 666777888},
+                        "text": "/start victim@example.com",
+                    },
+                },
+            )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "linked": False, "email": None}
+    reloaded = await store.get_user_by_id(victim["id"])
+    assert reloaded is not None
+    assert reloaded["telegram_chat_id"] is None
+    assert len(replies) == 1
+    assert "https://app.mailsquish.test" in replies[0]["text"]
+
+
+# =============================================================================
+# Test 23 — Telegram Single-Use Token Concurrent Consumption
+# =============================================================================
+@pytest.mark.asyncio
+async def test_23_telegram_token_single_use_concurrent(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """A single-use Telegram link token can only be consumed once even under concurrent requests."""
+    user = await store.create_user(email="atomic-tg@example.com")
+    token = "tok_single_use_123456"
+    await store.save_telegram_link_token(token, user["id"], ttl_seconds=600)
+
+    r1, r2 = await asyncio.gather(
+        store.consume_telegram_link_token(token),
+        store.consume_telegram_link_token(token),
+    )
+    results = [r for r in (r1, r2) if r is not None]
+    assert results == [user["id"]]
+
+
+# =============================================================================
+# Test 24 — Telegram Callback Ownership Check (chat_id mismatch)
+# =============================================================================
+@pytest.mark.asyncio
+async def test_24_telegram_callback_chat_id_ownership(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Callback queries from another chat_id (or missing chat_id) cannot mutate rules or overrides."""
+    owner = await store.create_user(email="owner@example.com", telegram_chat_id="1001")
+    await store.create_user(email="attacker@example.com", telegram_chat_id="9999")
+    await store.save_processed_email(
+        {
+            "user_id": owner["id"],
+            "gmail_message_id": "owned-msg-1",
+            "sender": "boss@owner.io",
+            "subject": "Confidential",
+            "stage_resolved": "stage2",
+            "bucket": "urgent",
+            "confidence": 0.95,
+            "summary": "Important memo",
+            "reason": "Direct",
+        }
+    )
+
+    app = create_app(settings_override=test_settings, store_override=store)
+    app.state.llm_router = LLMRouter(settings=test_settings, store=store)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Wrong chat_id
+        r_wrong = await client.post(
+            "/webhooks/telegram",
+            json={
+                "update_id": 2401,
+                "callback_query": {
+                    "id": "cb-bad-1",
+                    "data": "fb:mute:owned-msg-1",
+                    "message": {"chat": {"id": 9999}},
+                },
+            },
+        )
+        # Missing chat_id
+        r_missing = await client.post(
+            "/webhooks/telegram",
+            json={
+                "update_id": 2402,
+                "callback_query": {
+                    "id": "cb-bad-2",
+                    "data": "fb:mute:owned-msg-1",
+                },
+            },
+        )
+
+    assert r_wrong.status_code == 200
+    assert r_wrong.json()["ok"] is False
+    assert r_wrong.json()["error"] == "unauthorized"
+    assert r_missing.status_code == 200
+    assert r_missing.json()["ok"] is False
+    assert r_missing.json()["error"] == "unauthorized"
+
+    assert await store.list_sender_rules(owner["id"]) == []
+    owned = await store.get_processed_by_message_id("owned-msg-1", user_id=owner["id"])
+    assert owned is not None
+    assert owned["user_override"] is None
+
+
+# =============================================================================
+# Test 25 — Fail-Closed Production Secret Validation
+# =============================================================================
+def test_25_fail_closed_production_secrets(test_settings: Settings):
+    """validate_production_secrets() raises RuntimeError when required secrets are missing in prod."""
+    valid_key = base64.b64encode(b"k" * 32).decode("ascii")
+    prod_base = test_settings.model_copy(
+        update={
+            "demo_mode": False,
+            "token_encryption_key": valid_key,
+            "session_secret": "s" * 40,
+            "cron_secret": "c" * 32,
+            "telegram_bot_token": "123456:ABCDEF",
+            "telegram_webhook_secret": "t" * 32,
+        }
+    )
+    # Valid prod config passes
+    prod_base.validate_production_secrets()
+
+    with pytest.raises(RuntimeError, match="CRON_SECRET"):
+        prod_base.model_copy(update={"cron_secret": ""}).validate_production_secrets()
+
+    with pytest.raises(RuntimeError, match="TELEGRAM_WEBHOOK_SECRET"):
+        prod_base.model_copy(update={"telegram_webhook_secret": ""}).validate_production_secrets()
+
+    with pytest.raises(RuntimeError, match="SESSION_SECRET"):
+        prod_base.model_copy(update={"session_secret": ""}).validate_production_secrets()
+
+    with pytest.raises(RuntimeError, match="TOKEN_ENCRYPTION_KEY"):
+        prod_base.model_copy(update={"token_encryption_key": ""}).validate_production_secrets()
+
+
+# =============================================================================
+# Test 26 — Admin Router Reset Strictly Protected by X-Cron-Secret
+# =============================================================================
+@pytest.mark.asyncio
+async def test_26_router_reset_requires_cron_secret(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """POST /api/router/reset rejects user cookies and wrong secrets (403); accepts valid X-Cron-Secret."""
+    from app.security import SESSION_COOKIE_NAME, create_session_token
+
+    cfg = test_settings.model_copy(
+        update={
+            "demo_mode": False,
+            "token_encryption_key": base64.b64encode(b"x" * 32).decode("ascii"),
+            "session_secret": "admin-reset-session-secret-key-32-chars!!",
+            "cron_secret": "super-cron-secret-value",
+            "telegram_webhook_secret": "super-tg-secret-value",
+        }
+    )
+    user = await store.create_user(email="regular@example.com")
+    tok = create_session_token(user["id"], user["email"], cfg)
+
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        cookies={SESSION_COOKIE_NAME: tok},
+    ) as client:
+        assert (await client.post("/api/router/reset")).status_code == 403
+        assert (
+            await client.post("/api/router/reset", headers={"X-Cron-Secret": "wrong"})
+        ).status_code == 403
+        ok = await client.post(
+            "/api/router/reset",
+            headers={"X-Cron-Secret": "super-cron-secret-value"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["ok"] is True
+
+
+# =============================================================================
+# Test 27 — OAuth Re-Login Preserves Existing Refresh Token
+# =============================================================================
+@pytest.mark.asyncio
+async def test_27_oauth_relogin_preserves_refresh_token(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """If Google omits refresh_token on re-login, the stored refresh_token is preserved & reconnect flag cleared."""
+    from app.security import OAUTH_STATE_COOKIE_NAME, decrypt_token_dict
+
+    cfg = test_settings.model_copy(
+        update={
+            "demo_mode": False,
+            "token_encryption_key": base64.b64encode(b"r" * 32).decode("ascii"),
+            "session_secret": "relogin-secret-key-minimum-32-characters!",
+            "cron_secret": "cron-ok",
+            "telegram_webhook_secret": "tg-ok",
+            "frontend_url": "https://app.mailsquish.test",
+            "google_client_id": "cid",
+            "google_client_secret": "csec",
+            "google_redirect_uri": "https://api.mailsquish.test/auth/google/callback",
+            "google_pubsub_topic": "",
+        }
+    )
+    key = cfg.resolved_encryption_key()
+    old_enc = encrypt_token_dict(
+        {"access_token": "old-acc", "refresh_token": "original-refresh-token"},
+        key,
+    )
+    existing = await store.create_user(email="keep-ref@example.com", oauth_token_enc=old_enc)
+    await store.set_user_gmail_needs_reconnect(existing["id"], True)
+
+    app = create_app(settings_override=cfg, store_override=store)
+    app.state.llm_router = LLMRouter(settings=cfg, store=store)
+
+    state = "valid-oauth-state-token"
+    with respx.mock() as mock:
+        mock.post("https://oauth2.googleapis.com/token").mock(
+            return_value=httpx.Response(
+                200, json={"access_token": "new-acc-token", "expires_in": 3600}
+            )
+        )
+        mock.get("https://www.googleapis.com/oauth2/v3/userinfo").mock(
+            return_value=httpx.Response(
+                200, json={"email": "keep-ref@example.com", "name": "Keep Ref"}
+            )
+        )
+        mock.get("https://gmail.googleapis.com/gmail/v1/users/me/labels").mock(
+            return_value=httpx.Response(200, json={"labels": [{"id": "L1", "name": "MailSquish/Cleaned"}]})
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="https://api.mailsquish.test",
+            cookies={OAUTH_STATE_COOKIE_NAME: state},
+        ) as client:
+            resp = await client.get(
+                f"/auth/google/callback?code=c&state={state}",
+                follow_redirects=False,
+            )
+
+    assert resp.status_code == 302
+    reloaded = await store.get_user_by_id(existing["id"])
+    assert reloaded is not None
+    assert reloaded["gmail_needs_reconnect"] is False
+    bundle = decrypt_token_dict(bytes(reloaded["oauth_token_enc"]), key)
+    assert bundle["access_token"] == "new-acc-token"
+    assert bundle["refresh_token"] == "original-refresh-token"
+
+
+# =============================================================================
+# Test 28 — Stuck-Job Visibility Timeout Reaper
+# =============================================================================
+@pytest.mark.asyncio
+async def test_28_stuck_job_reaper(store: InMemoryDemoStore):
+    """reclaim_stale_jobs returns stale processing jobs to pending (or dlq at max_attempts), leaving fresh jobs."""
+    user = await store.create_user(email="reaper@example.com")
+    await store.enqueue_email_job(user["id"], "stale-requeue", max_attempts=5)
+    await store.enqueue_email_job(user["id"], "stale-dlq", max_attempts=3)
+    await store.enqueue_email_job(user["id"], "fresh-proc", max_attempts=5)
+    by_msg = {j["gmail_message_id"]: j for j in await store.list_jobs()}
+    j_requeue = by_msg["stale-requeue"]
+    j_dlq = by_msg["stale-dlq"]
+    j_fresh = by_msg["fresh-proc"]
+
+    old_ts = datetime.now(timezone.utc) - timedelta(seconds=600)
+    now_ts = datetime.now(timezone.utc)
+
+    store.email_jobs[j_requeue["id"]].update({"status": "processing", "attempts": 1, "locked_at": old_ts})
+    store.email_jobs[j_dlq["id"]].update({"status": "processing", "attempts": 3, "locked_at": old_ts})
+    store.email_jobs[j_fresh["id"]].update({"status": "processing", "attempts": 1, "locked_at": now_ts})
+
+    reclaimed = await store.reclaim_stale_jobs(stale_after_seconds=300)
+    assert reclaimed == 2
+    assert store.email_jobs[j_requeue["id"]]["status"] == "pending"
+    assert store.email_jobs[j_requeue["id"]]["locked_at"] is None
+    assert store.email_jobs[j_dlq["id"]]["status"] == "dlq"
+    assert store.email_jobs[j_fresh["id"]]["status"] == "processing"
+
+
+# =============================================================================
+# Test 29 — Token-Owned Sync Lock & Dirty-Flag Burst Follow-Up
+# =============================================================================
+@pytest.mark.asyncio
+async def test_29_lua_lock_ownership_and_sync_dirty(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Wrong token cannot release an active lock, and dirty flag triggers a follow-up history.list pass."""
+    uid = "lock-user-1"
+    tok1 = await store.acquire_sync_lock(uid, ttl_seconds=20)
+    assert tok1 is not None
+    assert await store.acquire_sync_lock(uid, ttl_seconds=20) is None
+    assert await store.release_sync_lock(uid, "wrong-token") is False
+    assert await store.release_sync_lock(uid, tok1) is True
+
+    # Test dirty flag causes a second history.list pass inside the webhook
+    enc = encrypt_token_dict(
+        {"access_token": "tok-dirty"}, test_settings.resolved_encryption_key()
+    )
+    user = await store.create_user(
+        email="dirty@example.com", oauth_token_enc=enc, last_history_id="10"
+    )
+    await store.mark_sync_dirty(user["id"], ttl_seconds=60)
+
+    calls = 0
+
+    def history_side_effect(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={"historyId": "11", "history": [{"messagesAdded": [{"message": {"id": "d-m1"}}]}]},
+            )
+        return httpx.Response(
+            200,
+            json={"historyId": "12", "history": [{"messagesAdded": [{"message": {"id": "d-m2"}}]}]},
+        )
+
+    app = create_app(settings_override=test_settings, store_override=store)
+    app.state.llm_router = LLMRouter(settings=test_settings, store=store)
+
+    with respx.mock() as mock:
+        mock.get("https://gmail.googleapis.com/gmail/v1/users/me/history").mock(
+            side_effect=history_side_effect
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/webhooks/gmail",
+                json={
+                    "message": {
+                        "data": _b64_pubsub_data(
+                            {"emailAddress": "dirty@example.com", "historyId": "11"}
+                        )
+                    }
+                },
+            )
+
+    assert resp.status_code == 200
+    assert calls == 2
+    assert resp.json()["enqueued"] == 2
+    assert resp.json()["history_id"] == "12"
+
+
+# =============================================================================
+# Test 30 — history.list Pagination & Null watch_expires_at Recovery
+# =============================================================================
+@pytest.mark.asyncio
+async def test_30_history_pagination_and_null_watch_expiry(store: InMemoryDemoStore):
+    """fetch_incremental_message_ids follows nextPageToken; get_expiring_watches includes watch_expires_at IS NULL."""
+    pages = [
+        {
+            "historyId": "201",
+            "nextPageToken": "page-2",
+            "history": [{"messagesAdded": [{"message": {"id": "p1-a"}}]}],
+        },
+        {
+            "historyId": "202",
+            "history": [{"messagesAdded": [{"message": {"id": "p2-b"}}]}],
+        },
+    ]
+    idx = 0
+
+    def paged_history(request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        body = pages[idx]
+        idx += 1
+        return httpx.Response(200, json=body)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("https://gmail.googleapis.com/gmail/v1/users/me/history").mock(
+            side_effect=paged_history
+        )
+        gc = GmailClient("tok-page")
+        ids, cursor, used_fb = await gc.fetch_incremental_message_ids(
+            start_history_id="200", fallback_history_id="202"
+        )
+        await gc.aclose()
+
+    assert used_fb is False
+    assert ids == ["p1-a", "p2-b"]
+    assert cursor == "202"
+
+    # Null watch_expires_at with oauth_token_enc MUST be returned for initial registration
+    u_null = await store.create_user(
+        email="nullwatch@example.com", oauth_token_enc=b"encrypted", watch_expires_at=None
+    )
+    u_no_tok = await store.create_user(
+        email="notok@example.com", oauth_token_enc=None, watch_expires_at=None
+    )
+    expiring = await store.get_expiring_watches(hours=48)
+    exp_ids = {u["id"] for u in expiring}
+    assert u_null["id"] in exp_ids
+    assert u_no_tok["id"] not in exp_ids
+
+
+# =============================================================================
+# Test 31 — ATS List-Unsubscribe Protection & Telegram Alert Idempotency
+# =============================================================================
+@pytest.mark.asyncio
+async def test_31_ats_list_unsubscribe_safe_and_telegram_idempotent(
+    test_settings: Settings, store: InMemoryDemoStore
+):
+    """Recruiter/ATS emails with List-Unsubscribe are NOT auto-archived in Stage 1; alerts send only once."""
+    from app.pipeline import run_stage1_filter
+    from app.telegram import TelegramNotifier
+
+    user = await store.create_user(email="candidate@example.com", telegram_chat_id="313131")
+    ats_email = EmailPayload(
+        gmail_message_id="ats-gh-1",
+        sender="Acme Recruiting <no-reply@greenhouse.io>",
+        subject="Your Backend Engineer Interview Schedule",
+        headers={"List-Unsubscribe": "<mailto:unsub@greenhouse.io>"},
+    )
+    # Must NOT resolve in Stage 1 as bulk useless mail
+    s1 = await run_stage1_filter(ats_email, user_id=user["id"], store=store, user=user)
+    assert s1 is None
+
+    # Telegram alert idempotency: re-running pipeline on already-alerted message sends 0 duplicate alerts
+    sent_count = 0
+    notifier = TelegramNotifier(settings=test_settings)
+    router = LLMRouter(settings=test_settings, store=store)
+    urgent_json = json.dumps(
+        {
+            "bucket": "urgent",
+            "confidence": 0.96,
+            "summary": "Interview scheduled with Acme.",
+            "summary_bullets": ["Confirm slot by tomorrow."],
+            "action_needed": "Reply requested",
+            "category": "jobs",
+            "reason": "Interview invite.",
+        }
+    )
+
+    def count_tg(request: httpx.Request) -> httpx.Response:
+        nonlocal sent_count
+        sent_count += 1
+        return httpx.Response(200, json={"ok": True})
+
+    with respx.mock() as mock:
+        mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200, json={"choices": [{"message": {"content": urgent_json}}]}
+            )
+        )
+        mock.post(f"https://api.telegram.org/bot{test_settings.telegram_bot_token}/sendMessage").mock(
+            side_effect=count_tg
+        )
+        first = await process_email_pipeline(
+            ats_email, user=user, job_id=None, store=store, llm_router=router,
+            settings=test_settings, telegram_notifier=notifier,
+        )
+        second = await process_email_pipeline(
+            ats_email, user=user, job_id=None, store=store, llm_router=router,
+            settings=test_settings, telegram_notifier=notifier,
+        )
+
+    assert first["bucket"] == "urgent"
+    assert first["telegram_sent_at"] is not None
+    assert second["telegram_sent_at"] is not None
+    assert sent_count == 1

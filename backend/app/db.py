@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import ssl
 import time
 import uuid
@@ -98,6 +99,21 @@ def normalize_rule_pattern(pattern: str, pattern_type: str = "email") -> str:
     return norm
 
 
+# Postgres advisory lock ID ensuring rolling deploys never race on DDL migrations
+_MIGRATION_ADVISORY_LOCK_ID = 74839201
+
+# Atomic Redis Lua scripts
+_LUA_RELEASE_LOCK = (
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+    "return redis.call('DEL', KEYS[1]) else return 0 end"
+)
+_LUA_GETDEL = (
+    "local v = redis.call('GET', KEYS[1]) "
+    "if v then redis.call('DEL', KEYS[1]) end "
+    "return v"
+)
+
+
 def _default_user_v2_fields() -> Dict[str, Any]:
     return {
         "safe_mode": True,
@@ -112,6 +128,7 @@ def _default_user_v2_fields() -> Dict[str, Any]:
         "quiet_start_hour": 23,
         "quiet_end_hour": 8,
         "last_digest_sent_at": None,
+        "gmail_needs_reconnect": False,
     }
 
 
@@ -153,10 +170,13 @@ class InMemoryDemoStore:
         self.processed_unique: Dict[Tuple[str, str], str] = {}  # (user_id, gmail_message_id) -> id
 
         # Redis replicas
-        self._redis_locks: Dict[str, float] = {}  # key -> expire_epoch
+        self._redis_locks: Dict[str, Tuple[str, float]] = {}  # key -> (token, expire_epoch)
+        self._sync_dirty: Dict[str, float] = {}  # user_id -> expire_epoch
         self._rules_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
         self._circuits: Dict[str, CircuitRecord] = {}
+        self._probe_locks: Dict[str, Tuple[str, float]] = {}  # provider -> (token, expire_epoch)
         self._tg_link_tokens: Dict[str, Tuple[str, float]] = {}
+        self._rate_limits: Dict[str, List[float]] = {}
         self.closed: bool = False
 
     async def close(self) -> None:
@@ -261,43 +281,19 @@ class InMemoryDemoStore:
             uid = self.users_by_email.get(email.lower()) or self.users_by_email.get(email)
             return dict(self.users[uid]) if uid else None
 
-    async def get_or_create_user_by_auth_id(
-        self, auth_user_id: str, email: Optional[str] = None, display_name: str = ""
-    ) -> Dict[str, Any]:
-        """Look up or provision a MailSquish user linked to a Neon Auth ``sub`` ID."""
+    async def get_user_by_telegram_chat_id(self, chat_id: str) -> Optional[Dict[str, Any]]:
+        target = str(chat_id)
         async with self._lock:
             for u in self.users.values():
-                if u.get("auth_user_id") == auth_user_id:
+                if u.get("telegram_chat_id") is not None and str(u.get("telegram_chat_id")) == target:
                     return dict(u)
-            resolved_email = (email or f"{auth_user_id}@neon-auth.local").lower()
-            if resolved_email in self.users_by_email:
-                u = self.users[self.users_by_email[resolved_email]]
-                u["auth_user_id"] = auth_user_id
-                u["updated_at"] = utcnow()
-                return dict(u)
-            uid = str(uuid.uuid4())
-            now = utcnow()
-            user = {
-                "id": uid,
-                "auth_user_id": auth_user_id,
-                "email": resolved_email,
-                "display_name": display_name,
-                "oauth_token_enc": None,
-                "last_history_id": "1000",
-                "watch_expires_at": None,
-                "interests_prompt": (
-                    "Job interviews, engineering opportunities, bank alerts, OTPs, "
-                    "flight tickets, and urgent personal messages."
-                ),
-                "telegram_chat_id": None,
-                "is_active": True,
-                **_default_user_v2_fields(),
-                "created_at": now,
-                "updated_at": now,
-            }
-            self.users[uid] = user
-            self.users_by_email[resolved_email] = uid
-            return dict(user)
+        return None
+
+    async def set_user_gmail_needs_reconnect(self, user_id: str, value: bool) -> None:
+        async with self._lock:
+            if user_id in self.users:
+                self.users[user_id]["gmail_needs_reconnect"] = bool(value)
+                self.users[user_id]["updated_at"] = utcnow()
 
     async def update_user_history_id(self, user_id: str, history_id: str) -> None:
         async with self._lock:
@@ -385,8 +381,11 @@ class InMemoryDemoStore:
                 dict(u)
                 for u in self.users.values()
                 if u.get("is_active")
-                and u.get("watch_expires_at") is not None
-                and u["watch_expires_at"] <= cutoff
+                and u.get("oauth_token_enc") is not None
+                and (
+                    u.get("watch_expires_at") is None
+                    or u["watch_expires_at"] <= cutoff
+                )
             ]
 
     async def update_user_watch_expiry(
@@ -399,20 +398,53 @@ class InMemoryDemoStore:
                     self.users[user_id]["last_history_id"] = str(history_id)
                 self.users[user_id]["updated_at"] = utcnow()
 
-    # -- Redis Sync Lock --
-    async def acquire_sync_lock(self, user_id: str, ttl_seconds: int = 15) -> bool:
+    # -- Redis Sync Lock (token-owned + burst dirty flag) --
+    async def acquire_sync_lock(self, user_id: str, ttl_seconds: int = 20) -> Optional[str]:
         key = f"lock:sync:{user_id}"
         now = time.monotonic()
+        token = secrets.token_urlsafe(16)
         async with self._lock:
-            exp = self._redis_locks.get(key, 0.0)
-            if exp > now:
-                return False
-            self._redis_locks[key] = now + ttl_seconds
-            return True
+            existing = self._redis_locks.get(key)
+            if existing and existing[1] > now:
+                return None
+            self._redis_locks[key] = (token, now + ttl_seconds)
+            return token
 
-    async def release_sync_lock(self, user_id: str) -> None:
+    async def release_sync_lock(self, user_id: str, lock_token: Optional[str]) -> bool:
+        if not lock_token:
+            return False
+        key = f"lock:sync:{user_id}"
         async with self._lock:
-            self._redis_locks.pop(f"lock:sync:{user_id}", None)
+            existing = self._redis_locks.get(key)
+            if existing and existing[0] == lock_token:
+                self._redis_locks.pop(key, None)
+                return True
+            return False
+
+    async def mark_sync_dirty(self, user_id: str, ttl_seconds: int = 60) -> None:
+        async with self._lock:
+            self._sync_dirty[user_id] = time.monotonic() + ttl_seconds
+
+    async def consume_sync_dirty(self, user_id: str) -> bool:
+        now = time.monotonic()
+        async with self._lock:
+            exp = self._sync_dirty.pop(user_id, 0.0)
+            return exp > now
+
+    async def check_rate_limit(
+        self, key: str, limit: int, window_seconds: int = 60
+    ) -> Tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        async with self._lock:
+            hits = [t for t in self._rate_limits.get(key, []) if t > cutoff]
+            if len(hits) >= limit:
+                retry_after = max(1, int(window_seconds - (now - hits[0])))
+                self._rate_limits[key] = hits
+                return False, retry_after
+            hits.append(now)
+            self._rate_limits[key] = hits
+            return True, 0
 
     async def save_telegram_link_token(
         self, token: str, user_id: str, ttl_seconds: int = 900
@@ -574,6 +606,51 @@ class InMemoryDemoStore:
                 job["updated_at"] = now
                 claimed.append(dict(job))
             return claimed
+
+    async def claim_job_by_id(
+        self, job_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically claim a specific pending job scoped strictly to ``user_id``."""
+        now = utcnow()
+        async with self._lock:
+            job = self.email_jobs.get(job_id)
+            if (
+                not job
+                or job["user_id"] != user_id
+                or job["status"] != "pending"
+            ):
+                return None
+            job["status"] = "processing"
+            job["locked_at"] = now
+            job["updated_at"] = now
+            return dict(job)
+
+    async def reclaim_stale_jobs(self, stale_after_seconds: int = 300) -> int:
+        """Visibility-timeout reaper: reclaim stuck 'processing' jobs to pending or dlq."""
+        now = utcnow()
+        cutoff = now - timedelta(seconds=stale_after_seconds)
+        reclaimed = 0
+        async with self._lock:
+            for job in self.email_jobs.values():
+                if (
+                    job["status"] == "processing"
+                    and job.get("locked_at") is not None
+                    and job["locked_at"] < cutoff
+                ):
+                    next_attempt = int(job.get("attempts", 0)) + 1
+                    max_attempts = int(job.get("max_attempts", 5))
+                    job["attempts"] = next_attempt
+                    job["locked_at"] = None
+                    job["updated_at"] = now
+                    if next_attempt >= max_attempts:
+                        job["status"] = "dlq"
+                        job["last_error"] = "Visibility timeout exceeded (worker crash/restart)"
+                    else:
+                        job["status"] = "pending"
+                        job["next_run_at"] = now + timedelta(seconds=30)
+                        job["last_error"] = "Reclaimed after visibility timeout"
+                    reclaimed += 1
+        return reclaimed
 
     async def mark_job_done(self, job_id: str) -> None:
         async with self._lock:
@@ -756,7 +833,52 @@ class InMemoryDemoStore:
                 if r["user_id"] == user_id and r["id"] in id_set:
                     r["included_in_digest"] = True
 
-    # -- Circuit Breaker State (mirrors Redis) --
+    async def mark_telegram_sent(
+        self, user_id: str, gmail_message_id: str, sent_at: Optional[datetime] = None
+    ) -> None:
+        async with self._lock:
+            pid = self.processed_unique.get((user_id, gmail_message_id))
+            if pid and pid in self.processed_emails:
+                self.processed_emails[pid]["telegram_sent_at"] = sent_at or utcnow()
+
+    async def get_overview_counts(self, user_id: str) -> Dict[str, int]:
+        async with self._lock:
+            rows = [r for r in self.processed_emails.values() if r["user_id"] == user_id]
+            pending = sum(1 for j in self.email_jobs.values() if j["user_id"] == user_id and j["status"] == "pending")
+            dlq = sum(1 for j in self.email_jobs.values() if j["user_id"] == user_id and j["status"] == "dlq")
+        return {
+            "total": len(rows),
+            "stage1": sum(1 for r in rows if r["stage_resolved"] == "stage1"),
+            "stage2": sum(1 for r in rows if r["stage_resolved"] == "stage2"),
+            "rescued": sum(1 for r in rows if r["bucket"] in ("urgent", "interesting")),
+            "filtered": sum(1 for r in rows if r["bucket"] == "useless"),
+            "uncertain": sum(1 for r in rows if r["bucket"] == "uncertain"),
+            "pending_jobs": pending,
+            "dlq_jobs": dlq,
+        }
+
+    # -- Circuit Breaker State (mirrors Redis + HALF_OPEN single-probe lock) --
+    async def acquire_circuit_probe_lock(
+        self, provider: str, ttl_seconds: int = 15
+    ) -> Optional[str]:
+        now = time.monotonic()
+        token = secrets.token_urlsafe(12)
+        async with self._lock:
+            existing = self._probe_locks.get(provider)
+            if existing and existing[1] > now:
+                return None
+            self._probe_locks[provider] = (token, now + ttl_seconds)
+            return token
+
+    async def release_circuit_probe_lock(
+        self, provider: str, lock_token: Optional[str]
+    ) -> None:
+        if not lock_token:
+            return
+        async with self._lock:
+            existing = self._probe_locks.get(provider)
+            if existing and existing[0] == lock_token:
+                self._probe_locks.pop(provider, None)
     async def get_circuit(self, provider: str) -> CircuitRecord:
         now = time.monotonic()
         async with self._lock:
@@ -825,7 +947,7 @@ class PostgresRedisStore:
         self.redis_connected = redis_client is not None
         # Used ONLY in DEMO_MODE when Redis is unavailable locally
         self._mem_lock = asyncio.Lock()
-        self._mem_redis_locks: Dict[str, float] = {}
+        self._mem_redis_locks: Dict[str, Any] = {}
         self._mem_rules_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
         self._mem_circuits: Dict[str, CircuitRecord] = {}
         self._mem_tg_link_tokens: Dict[str, Tuple[str, float]] = {}
@@ -880,8 +1002,36 @@ class PostgresRedisStore:
             await self.redis.aclose()
 
     async def run_migrations(self) -> None:
+        """Apply pending SQL migrations once using a Postgres session advisory lock."""
         migrations_dir = Path(__file__).resolve().parent.parent / "migrations"
         migration_files = sorted(migrations_dir.glob("*.sql"))
+
+        async def _apply_on_conn(conn: asyncpg.Connection) -> None:
+            await conn.execute("SELECT pg_advisory_lock($1)", _MIGRATION_ADVISORY_LOCK_ID)
+            try:
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        filename    TEXT PRIMARY KEY,
+                        applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                applied_rows = await conn.fetch("SELECT filename FROM schema_migrations")
+                applied = {r["filename"] for r in applied_rows}
+                for path in migration_files:
+                    if path.name in applied:
+                        continue
+                    sql = path.read_text(encoding="utf-8")
+                    await conn.execute(sql)
+                    await conn.execute(
+                        "INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING",
+                        path.name,
+                    )
+                    logger.info("Applied migration %s", path.name)
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock($1)", _MIGRATION_ADVISORY_LOCK_ID)
+
         if self.direct_dsn:
             clean_dsn, ssl_ctx, _ = prepare_asyncpg_dsn(self.direct_dsn)
             conn_kwargs: Dict[str, Any] = {"dsn": clean_dsn}
@@ -889,18 +1039,12 @@ class PostgresRedisStore:
                 conn_kwargs["ssl"] = ssl_ctx
             conn = await asyncpg.connect(**conn_kwargs)
             try:
-                for path in migration_files:
-                    sql = path.read_text(encoding="utf-8")
-                    await conn.execute(sql)
-                    logger.info("Applied migration %s", path.name)
+                await _apply_on_conn(conn)
             finally:
                 await conn.close()
             return
         async with self.pool.acquire() as conn:
-            for path in migration_files:
-                sql = path.read_text(encoding="utf-8")
-                await conn.execute(sql)
-                logger.info("Applied migration %s", path.name)
+            await _apply_on_conn(conn)
 
     @staticmethod
     def _row_to_dict(row: Optional[asyncpg.Record]) -> Optional[Dict[str, Any]]:
@@ -988,31 +1132,21 @@ class PostgresRedisStore:
             row = await conn.fetchrow("SELECT * FROM users WHERE email = $1", email.lower())
         return self._row_to_dict(row)
 
-    async def get_or_create_user_by_auth_id(
-        self, auth_user_id: str, email: Optional[str] = None, display_name: str = ""
-    ) -> Dict[str, Any]:
-        """Look up or provision a MailSquish user linked to a Neon Auth ``sub`` ID."""
-        resolved_email = (email or f"{auth_user_id}@neon-auth.local").lower()
+    async def get_user_by_telegram_chat_id(self, chat_id: str) -> Optional[Dict[str, Any]]:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM users WHERE auth_user_id = $1", auth_user_id
+                "SELECT * FROM users WHERE telegram_chat_id = $1",
+                str(chat_id),
             )
-            if row is not None:
-                return self._row_to_dict(row)  # type: ignore[return-value]
-            row = await conn.fetchrow(
-                """
-                INSERT INTO users (auth_user_id, email, display_name)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (email) DO UPDATE SET
-                    auth_user_id = COALESCE(users.auth_user_id, EXCLUDED.auth_user_id),
-                    updated_at = NOW()
-                RETURNING *
-                """,
-                auth_user_id,
-                resolved_email,
-                display_name,
+        return self._row_to_dict(row)
+
+    async def set_user_gmail_needs_reconnect(self, user_id: str, value: bool) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET gmail_needs_reconnect = $2, updated_at = NOW() WHERE id = $1::uuid",
+                user_id,
+                bool(value),
             )
-        return self._row_to_dict(row)  # type: ignore[return-value]
 
     async def update_user_history_id(self, user_id: str, history_id: str) -> None:
         async with self.pool.acquire() as conn:
@@ -1138,10 +1272,13 @@ class PostgresRedisStore:
                 """
                 SELECT * FROM users
                 WHERE is_active = TRUE
-                  AND watch_expires_at IS NOT NULL
-                  AND watch_expires_at <= NOW() + ($1 || ' hours')::INTERVAL
+                  AND oauth_token_enc IS NOT NULL
+                  AND (
+                    watch_expires_at IS NULL
+                    OR watch_expires_at <= NOW() + make_interval(hours => $1)
+                  )
                 """,
-                str(hours),
+                int(hours),
             )
         return [self._row_to_dict(r) for r in rows if r]  # type: ignore[misc]
 
@@ -1162,25 +1299,90 @@ class PostgresRedisStore:
                 str(history_id) if history_id is not None else None,
             )
 
-    # -- Redis Sync Lock --
-    async def acquire_sync_lock(self, user_id: str, ttl_seconds: int = 15) -> bool:
-        if self.redis is not None:
-            result = await self.redis.set(f"lock:sync:{user_id}", "1", nx=True, ex=ttl_seconds)
-            return bool(result)
+    # -- Atomic Redis Helpers (GETDEL with Lua fallback) --
+    async def _redis_getdel(self, key: str) -> Optional[str]:
+        assert self.redis is not None
+        try:
+            return await self.redis.getdel(key)
+        except Exception:
+            return await self.redis.eval(_LUA_GETDEL, 1, key)  # type: ignore[misc]
+
+    # -- Redis Sync Lock (token-owned + Lua release + burst dirty flag) --
+    async def acquire_sync_lock(self, user_id: str, ttl_seconds: int = 20) -> Optional[str]:
+        token = secrets.token_urlsafe(16)
         key = f"lock:sync:{user_id}"
+        if self.redis is not None:
+            result = await self.redis.set(key, token, nx=True, ex=ttl_seconds)
+            return token if result else None
         now = time.monotonic()
         async with self._mem_lock:
-            if self._mem_redis_locks.get(key, 0.0) > now:
-                return False
-            self._mem_redis_locks[key] = now + ttl_seconds
-            return True
+            existing = self._mem_redis_locks.get(key)
+            if existing and existing[1] > now:
+                return None
+            self._mem_redis_locks[key] = (token, now + ttl_seconds)  # type: ignore[assignment]
+            return token
 
-    async def release_sync_lock(self, user_id: str) -> None:
+    async def release_sync_lock(self, user_id: str, lock_token: Optional[str]) -> bool:
+        if not lock_token:
+            return False
+        key = f"lock:sync:{user_id}"
         if self.redis is not None:
-            await self.redis.delete(f"lock:sync:{user_id}")
-            return
+            res = await self.redis.eval(_LUA_RELEASE_LOCK, 1, key, lock_token)
+            return bool(res)
         async with self._mem_lock:
-            self._mem_redis_locks.pop(f"lock:sync:{user_id}", None)
+            existing = self._mem_redis_locks.get(key)
+            if isinstance(existing, tuple) and existing[0] == lock_token:
+                self._mem_redis_locks.pop(key, None)
+                return True
+            return False
+
+    async def mark_sync_dirty(self, user_id: str, ttl_seconds: int = 60) -> None:
+        if self.redis is not None:
+            try:
+                await self.redis.set(f"sync:dirty:{user_id}", "1", ex=ttl_seconds)
+                return
+            except Exception as exc:
+                logger.warning("Redis mark_sync_dirty failed: %s", exc)
+        async with self._mem_lock:
+            self._mem_redis_locks[f"dirty:{user_id}"] = time.monotonic() + ttl_seconds
+
+    async def consume_sync_dirty(self, user_id: str) -> bool:
+        if self.redis is not None:
+            try:
+                val = await self._redis_getdel(f"sync:dirty:{user_id}")
+                return val is not None
+            except Exception as exc:
+                logger.warning("Redis consume_sync_dirty failed: %s", exc)
+                return False
+        now = time.monotonic()
+        async with self._mem_lock:
+            exp = self._mem_redis_locks.pop(f"dirty:{user_id}", 0.0)
+            return isinstance(exp, (int, float)) and exp > now
+
+    async def check_rate_limit(
+        self, key: str, limit: int, window_seconds: int = 60
+    ) -> Tuple[bool, int]:
+        if self.redis is not None:
+            try:
+                now_ms = int(time.time() * 1000)
+                window_start = now_ms - (window_seconds * 1000)
+                rk = f"rl:{key}"
+                member = f"{now_ms}-{secrets.token_hex(4)}"
+                pipe = self.redis.pipeline(transaction=True)
+                pipe.zremrangebyscore(rk, 0, window_start)
+                pipe.zcard(rk)
+                pipe.zadd(rk, {member: now_ms})
+                pipe.expire(rk, window_seconds + 5)
+                results = await pipe.execute()
+                count_before = int(results[1])
+                if count_before >= limit:
+                    await self.redis.zrem(rk, member)
+                    return False, max(1, window_seconds)
+                return True, 0
+            except Exception as exc:
+                logger.warning("Redis rate-limit check failed open: %s", exc)
+                return True, 0
+        return True, 0
 
     async def save_telegram_link_token(
         self, token: str, user_id: str, ttl_seconds: int = 900
@@ -1193,11 +1395,7 @@ class PostgresRedisStore:
 
     async def consume_telegram_link_token(self, token: str) -> Optional[str]:
         if self.redis is not None:
-            key = f"tg_link:{token}"
-            uid = await self.redis.get(key)
-            if uid:
-                await self.redis.delete(key)
-            return uid
+            return await self._redis_getdel(f"tg_link:{token}")
         now = time.monotonic()
         async with self._mem_lock:
             entry = self._mem_tg_link_tokens.pop(token, None)
@@ -1205,7 +1403,7 @@ class PostgresRedisStore:
                 return None
             return entry[0]
 
-    # -- Sender Rules + Redis Cache --
+    # -- Sender Rules + Resilient Redis Cache --
     async def list_sender_rules(self, user_id: str) -> List[Dict[str, Any]]:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
@@ -1217,15 +1415,21 @@ class PostgresRedisStore:
     async def get_cached_sender_rules(self, user_id: str) -> List[Dict[str, Any]]:
         if self.redis is not None:
             cache_key = f"rules:{user_id}"
-            cached = await self.redis.get(cache_key)
-            if cached:
-                return json.loads(cached)
+            try:
+                cached = await self.redis.get(cache_key)
+                if cached:
+                    return json.loads(cached)
+            except Exception as exc:
+                logger.warning("Redis rules cache read failed; falling back to Postgres: %s", exc)
             rules = await self.list_sender_rules(user_id)
-            serializable = [
-                {**r, "created_at": r["created_at"].isoformat() if isinstance(r["created_at"], datetime) else r["created_at"]}
-                for r in rules
-            ]
-            await self.redis.set(cache_key, json.dumps(serializable), ex=300)
+            try:
+                serializable = [
+                    {**r, "created_at": r["created_at"].isoformat() if isinstance(r["created_at"], datetime) else r["created_at"]}
+                    for r in rules
+                ]
+                await self.redis.set(cache_key, json.dumps(serializable), ex=300)
+            except Exception as exc:
+                logger.warning("Redis rules cache write failed: %s", exc)
             return rules
         now = time.monotonic()
         async with self._mem_lock:
@@ -1239,7 +1443,10 @@ class PostgresRedisStore:
 
     async def invalidate_rules_cache(self, user_id: str) -> None:
         if self.redis is not None:
-            await self.redis.delete(f"rules:{user_id}")
+            try:
+                await self.redis.delete(f"rules:{user_id}")
+            except Exception as exc:
+                logger.warning("Redis rules cache invalidate failed: %s", exc)
             return
         async with self._mem_lock:
             self._mem_rules_cache.pop(user_id, None)
@@ -1384,6 +1591,60 @@ class PostgresRedisStore:
             if d:
                 result.append(d)
         return result
+
+    async def claim_job_by_id(
+        self, job_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE email_jobs
+                SET status = 'processing',
+                    locked_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = $1::uuid
+                  AND user_id = $2::uuid
+                  AND status = 'pending'
+                RETURNING *
+                """,
+                job_id,
+                user_id,
+            )
+        d = self._row_to_dict(row)
+        if d and isinstance(d.get("payload_json"), str):
+            d["payload_json"] = json.loads(d["payload_json"])
+        return d
+
+    async def reclaim_stale_jobs(self, stale_after_seconds: int = 300) -> int:
+        async with self.pool.acquire() as conn:
+            res = await conn.execute(
+                """
+                UPDATE email_jobs
+                SET status = CASE
+                        WHEN attempts + 1 >= max_attempts THEN 'dlq'
+                        ELSE 'pending'
+                    END,
+                    attempts = attempts + 1,
+                    next_run_at = CASE
+                        WHEN attempts + 1 >= max_attempts THEN next_run_at
+                        ELSE NOW() + INTERVAL '30 seconds'
+                    END,
+                    locked_at = NULL,
+                    last_error = CASE
+                        WHEN attempts + 1 >= max_attempts THEN 'Visibility timeout exceeded (worker crash/restart)'
+                        ELSE 'Reclaimed after visibility timeout'
+                    END,
+                    updated_at = NOW()
+                WHERE status = 'processing'
+                  AND locked_at < NOW() - make_interval(secs => $1)
+                """,
+                int(stale_after_seconds),
+            )
+        parts = res.split()
+        try:
+            return int(parts[-1]) if parts else 0
+        except ValueError:
+            return 0
 
     async def mark_job_done(self, job_id: str) -> None:
         async with self.pool.acquire() as conn:
@@ -1656,7 +1917,82 @@ class PostgresRedisStore:
                 email_ids,
             )
 
-    # -- Redis Circuit Breaker State --
+    async def mark_telegram_sent(
+        self, user_id: str, gmail_message_id: str, sent_at: Optional[datetime] = None
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE processed_emails
+                SET telegram_sent_at = COALESCE($3, NOW())
+                WHERE user_id = $1::uuid AND gmail_message_id = $2
+                """,
+                user_id,
+                gmail_message_id,
+                sent_at,
+            )
+
+    async def get_overview_counts(self, user_id: str) -> Dict[str, int]:
+        async with self.pool.acquire() as conn:
+            pe = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE stage_resolved = 'stage1')::int AS stage1,
+                    COUNT(*) FILTER (WHERE stage_resolved = 'stage2')::int AS stage2,
+                    COUNT(*) FILTER (WHERE bucket IN ('urgent', 'interesting'))::int AS rescued,
+                    COUNT(*) FILTER (WHERE bucket = 'useless')::int AS filtered,
+                    COUNT(*) FILTER (WHERE bucket = 'uncertain')::int AS uncertain
+                FROM processed_emails
+                WHERE user_id = $1::uuid
+                """,
+                user_id,
+            )
+            jb = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_jobs,
+                    COUNT(*) FILTER (WHERE status = 'dlq')::int AS dlq_jobs
+                FROM email_jobs
+                WHERE user_id = $1::uuid
+                """,
+                user_id,
+            )
+        return {
+            "total": int(pe["total"]) if pe else 0,
+            "stage1": int(pe["stage1"]) if pe else 0,
+            "stage2": int(pe["stage2"]) if pe else 0,
+            "rescued": int(pe["rescued"]) if pe else 0,
+            "filtered": int(pe["filtered"]) if pe else 0,
+            "uncertain": int(pe["uncertain"]) if pe else 0,
+            "pending_jobs": int(jb["pending_jobs"]) if jb else 0,
+            "dlq_jobs": int(jb["dlq_jobs"]) if jb else 0,
+        }
+
+    # -- Redis Circuit Breaker State (atomic + HALF_OPEN single-probe lock) --
+    async def acquire_circuit_probe_lock(
+        self, provider: str, ttl_seconds: int = 15
+    ) -> Optional[str]:
+        token = secrets.token_urlsafe(12)
+        if self.redis is not None:
+            try:
+                ok = await self.redis.set(f"cb:{provider}:probe_lock", token, nx=True, ex=ttl_seconds)
+                return token if ok else None
+            except Exception as exc:
+                logger.warning("Redis probe_lock failed: %s", exc)
+                return None
+        return token
+
+    async def release_circuit_probe_lock(
+        self, provider: str, lock_token: Optional[str]
+    ) -> None:
+        if not lock_token or self.redis is None:
+            return
+        try:
+            await self.redis.eval(_LUA_RELEASE_LOCK, 1, f"cb:{provider}:probe_lock", lock_token)
+        except Exception as exc:
+            logger.warning("Redis probe_lock release failed: %s", exc)
+
     async def get_circuit(self, provider: str) -> CircuitRecord:
         if self.redis is not None:
             state_key = f"cb:{provider}:state"

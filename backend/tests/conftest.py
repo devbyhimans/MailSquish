@@ -23,6 +23,8 @@ def test_settings(encryption_key_b64: str) -> Settings:
         demo_mode=True,
         use_in_memory_demo_store=True,
         token_encryption_key=encryption_key_b64,
+        cron_secret="",
+        telegram_webhook_secret="",
         groq_api_key="test-groq-key",
         groq_base_url="https://api.groq.com/openai/v1",
         groq_model="openai/gpt-oss-20b",

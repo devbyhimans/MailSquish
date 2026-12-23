@@ -492,6 +492,7 @@ function WorkspaceShell() {
             <button
               key={id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => handleSelectNav(id)}
               className={`relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors duration-150 cursor-pointer ${
                 active

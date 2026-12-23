@@ -546,3 +546,83 @@ Route (app)                                 Size  First Load JS
 - **Tracked-file secret scan** (`gsk_`, `AIza`, `GOCSPX-`, `rediss://`, `postgresql://`, `.env.local`): **`SECRET_SCAN_CLEAN: 0 matches`**
 - **New Daily Brief Cron**: `.github/workflows/daily-digest.yml` (runs hourly `0 * * * *`, posts to `/internal/cron/daily-digest` using `APP_URL` fallback to `https://mailsquish.onrender.com` and `CRON_SECRET`).
 - **Windows / Slim Container Timezone Fix**: Added `tzdata>=2024.1` to `backend/requirements.txt` and graceful `timezone.utc` fallback in `pipeline.py` and `main.py`.
+
+---
+
+## 10. CTO Audit Remediation & Hardening Verification (2026-12-23)
+
+All Critical, High, and Medium findings from the production audit were closed while preserving 100% of Product V2 features and the current Obsidian / Porcelain Precision theme (`HEAD` `954be9f`, including custom `<Select />` popover).
+
+### 10.1 Key Security, Reliability & Architecture Changes
+- **Telegram Auth & Ownership**: Removed raw `/start <email>` account linking in `backend/app/routers/webhooks.py`; single-use random tokens (`secrets.token_urlsafe(24)`) are consumed atomically via Redis `GETDEL` (Lua fallback). `handle_telegram_callback()` requires `callback_query.message.chat.id` and resolves owner strictly by `telegram_chat_id` before scoped lookup.
+- **Fail-Closed Secrets & Admin Endpoints**: Added `validate_production_secrets()` in `backend/app/config.py` (raises `RuntimeError` when `DEMO_MODE=false` and required secrets are missing). Replaced secret equality checks with `hmac.compare_digest`. Moved `POST /api/router/reset` strictly behind `X-Cron-Secret`. Restricted `POST /api/simulate-email` to `DEMO_MODE=true` using `process_job_by_id()`.
+- **Local Pub/Sub JWKS Verification**: Replaced remote `tokeninfo` HTTP call in `backend/app/security.py` with cached RS256 JWKS verification via `PyJWKClient` executed in `asyncio.to_thread()`.
+- **OAuth Refresh Token Preservation & Reconnect UX**: `GET /auth/google/callback` preserves prior `refresh_token` when Google omits it on re-login and clears `gmail_needs_reconnect`. Added `role="alert"` **Reconnect Gmail** banner in `HomeView.tsx` and action button in `SettingsView.tsx`.
+- **Queue Reliability & Sync Hardening**: Added `backend/migrations/003_hardening.sql` (`schema_migrations`, `processed_emails.telegram_sent_at`, `users.gmail_needs_reconnect`, composite indexes), advisory-locked migration runner, stuck-job visibility-timeout reaper (`reclaim_stale_jobs`), `asyncio.Event` worker wakeup, token-owned Lua sync locks + `sync:dirty` follow-up loop, paginated `history.list`, and `GmailRateLimitError` backoff.
+- **ATS-Safe Stage 1 & Alert Idempotency**: `List-Unsubscribe` alone no longer auto-archives recruiter/ATS/security mail in Stage 1 (`HIGH_SIGNAL_SENDER_DOMAINS` + `HIGH_SIGNAL_SUBJECT_TERMS`). Telegram alerts are guarded by `telegram_sent_at` to prevent duplicates on retry.
+- **Modularization & Ops**: Split monolithic `backend/app/main.py` into `logging_utils.py`, `deps.py`, and `routers/{auth,webhooks,cron,emails,settings}.py`; pinned all `backend/requirements.txt` dependencies with `==`; added `backend/evals/` (60 labeled emails), `backend/tests/test_postgres_redis_integration.py`, and `.github/workflows/ci.yml`.
+- **In-Memory Parity Fixes Caught by Tests**: Removed stray duplicate `self.pool` method shadows for `claim_job_by_id`/`reclaim_stale_jobs` inside `InMemoryDemoStore`, and added `oauth_token_enc IS NOT NULL` check to `InMemoryDemoStore.get_expiring_watches()`.
+
+### 10.2 Live Neon Postgres Migration (`003_hardening.sql` — Run Twice Idempotently)
+```text
+BEFORE_COUNTS: {'users': 4, 'sender_rules': 3, 'email_jobs': 92, 'processed_emails': 91}
+AFTER_COUNTS: {'users': 4, 'sender_rules': 3, 'email_jobs': 92, 'processed_emails': 91}
+SCHEMA_MIGRATIONS: ['001_init.sql', '002_product_v2.sql', '003_hardening.sql']
+NEW_COLUMNS: ['processed_emails.telegram_sent_at', 'users.gmail_needs_reconnect']
+NEW_INDEXES: ['idx_email_jobs_processing_locked', 'idx_email_jobs_user_status_created']
+STATUS: PASS (003_hardening.sql applied twice idempotently, zero data loss)
+```
+
+### 10.3 Backend Automated Test Suite (`pytest -v`)
+```text
+platform win32 -- Python 3.14.3, pytest-9.2.0, pluggy-1.7.0
+collecting ... collected 32 items
+tests/test_mailsquish.py::test_01_pubsub_idempotency PASSED              [  3%]
+...
+tests/test_mailsquish.py::test_21_preview_recent_is_readonly PASSED      [ 65%]
+tests/test_mailsquish.py::test_22_telegram_raw_email_rejected PASSED     [ 68%]
+tests/test_mailsquish.py::test_23_telegram_token_single_use_concurrent PASSED [ 71%]
+tests/test_mailsquish.py::test_24_telegram_callback_chat_id_ownership PASSED [ 75%]
+tests/test_mailsquish.py::test_25_fail_closed_production_secrets PASSED  [ 78%]
+tests/test_mailsquish.py::test_26_router_reset_requires_cron_secret PASSED [ 81%]
+tests/test_mailsquish.py::test_27_oauth_relogin_preserves_refresh_token PASSED [ 84%]
+tests/test_mailsquish.py::test_28_stuck_job_reaper PASSED                [ 87%]
+tests/test_mailsquish.py::test_29_lua_lock_ownership_and_sync_dirty PASSED [ 90%]
+tests/test_mailsquish.py::test_30_history_pagination_and_null_watch_expiry PASSED [ 93%]
+tests/test_mailsquish.py::test_31_ats_list_unsubscribe_safe_and_telegram_idempotent PASSED [ 96%]
+tests/test_postgres_redis_integration.py::test_pg_redis_migrations_queue_locks_and_tokens SKIPPED [100%]
+======================= 31 passed, 1 skipped in 17.34s ========================
+```
+*(Zero warnings. `test_postgres_redis_integration.py` skips locally without Docker and runs against real `postgres:16-alpine` + `redis:7-alpine` in `.github/workflows/ci.yml`.)*
+
+### 10.4 Offline Classification Eval Harness (`python -m evals.run_eval --mode offline`)
+```text
+=== MailSquish Eval Scorecard (mode=offline, n=60) ===
+Accuracy          : 90.0%
+Urgent Recall     : 85.0%
+Useless Precision : 100.0%
+Macro F1          : 89.9%
+Stage 1 Hit Rate  : 25.0%
+Latency p50 / p95 : 6.8ms / 9.8ms
+Providers used    : {'demo-heuristic': 45}
+```
+
+### 10.5 Frontend Verification (`lint`, `tsc`, `build`) & Scans
+```text
+> mailsquish-frontend@1.0.0 lint
+> eslint .
+(0 errors, 0 warnings)
+
+npx tsc --noEmit
+(exit 0)
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                    15.6 kB         163 kB
+├ ○ /_not-found                            994 B         104 kB
+├ ○ /icon.svg                                0 B            0 B
+└ ○ /privacy                             3.59 kB         151 kB
++ First Load JS shared by all             103 kB
+```
+- **UI jargon scan** (`frontend/app/` and `frontend/components/`): **`0` matches**
+- **`setInterval` polling check** (`frontend/app/page.tsx`): **`0` matches**
+- **Tracked-file secret scan** (excluding `.env.example` and docs placeholder patterns): **`0` real secrets found**

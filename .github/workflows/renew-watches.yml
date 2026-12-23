@@ -10,30 +10,33 @@ jobs:
   renew-watches:
     runs-on: ubuntu-latest
     steps:
-      - name: Wake Render backend
+      - name: Wake backend and trigger watch renewal cron
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
+          BASE_URL="${APP_URL:-https://mailsquish.onrender.com}"
+          BASE_URL="${BASE_URL%/}"
+          test -n "$CRON_SECRET" || (echo "Missing CRON_SECRET repo secret" && exit 1)
+
+          READY=0
           for i in $(seq 1 10); do
-            CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 30 \
-              "https://mailsquish.onrender.com/health" || echo "000")
-            echo "Attempt $i: HTTP $CODE"
+            CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 90 --retry 2 "$BASE_URL/health" || echo "000")
+            echo "Attempt $i/10: HTTP $CODE"
             if [ "$CODE" = "200" ]; then
-              cat /tmp/health.json
-              echo ""
-              exit 0
+              READY=1
+              break
             fi
             sleep 10
           done
-          echo "Render backend did not return HTTP 200 after 10 attempts"
-          cat /tmp/health.json || true
-          exit 1
 
-      - name: Trigger watch renewal cron
-        env:
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-        run: |
-          test -n "$CRON_SECRET" || (echo "Missing CRON_SECRET repo secret" && exit 1)
-          RESPONSE=$(curl -sS -w "\nHTTP_CODE:%{http_code}" --max-time 60 \
-            -X POST "https://mailsquish.onrender.com/internal/cron/renew-watches" \
+          if [ "$READY" -ne 1 ]; then
+            echo "Backend did not return HTTP 200 after 10 attempts"
+            exit 1
+          fi
+
+          RESPONSE=$(curl -sS -w "\nHTTP_CODE:%{http_code}" --max-time 90 --retry 2 \
+            -X POST "$BASE_URL/internal/cron/renew-watches" \
             -H "X-Cron-Secret: ${CRON_SECRET}")
           echo "$RESPONSE"
           echo "$RESPONSE" | grep -q "HTTP_CODE:200"

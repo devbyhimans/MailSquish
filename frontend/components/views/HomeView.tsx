@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import {
+  AlertCircle,
   Archive,
   Bell,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { authApi } from "@/lib/api";
 import {
   Badge,
   Button,
@@ -89,6 +91,37 @@ export function HomeView({
 
   return (
     <div className="space-y-6">
+      {/* Reconnect Gmail banner when Google token has been revoked or expired */}
+      {user.gmail_needs_reconnect ? (
+        <div
+          role="alert"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#F43F5E]/30 bg-[#F43F5E]/[0.08] px-4 py-3"
+        >
+          <div className="flex items-start gap-2.5 text-xs">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#F43F5E]" />
+            <div>
+              <p className="font-medium text-fg">
+                Reconnect Gmail to resume inbox updates
+              </p>
+              <p className="mt-0.5 text-fg-secondary">
+                Your Google connection expired or was revoked. Reconnecting
+                restores automatic sorting safely.
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              window.location.href = authApi.googleLoginUrl();
+            }}
+            className="shrink-0"
+          >
+            Reconnect Gmail
+          </Button>
+        </div>
+      ) : null}
+
       {/* Safe Mode gentle callout */}
       {user.safe_mode ? (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#10B981]/25 bg-[#10B981]/[0.07] px-4 py-3">
