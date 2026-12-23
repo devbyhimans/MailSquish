@@ -549,6 +549,8 @@ async def process_email_pipeline(
             "summary_bullets": outcome.get("summary_bullets", []),
             "action_needed": outcome.get("action_needed"),
             "reason": outcome["reason"],
+            "stage_resolved": outcome["stage_resolved"],
+            "llm_provider": outcome.get("llm_provider"),
             "would_clean": outcome["gmail_action"] in ("labeled_safe_mode", "moved_to_cleaned", "archived_ai_filtered"),
             "safe_mode": safe_mode,
         }

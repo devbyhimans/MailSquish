@@ -23,7 +23,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import Settings, get_settings
 from app.db import InMemoryDemoStore
-from app.llm_router import LLMRouter
+from app.llm_router import AllProvidersUnavailableError, LLMRouter
 from app.pipeline import process_email_pipeline
 from app.schemas import EmailPayload
 
@@ -38,9 +38,13 @@ def _percentile(values: List[float], pct: float) -> float:
     return ordered[idx]
 
 
-async def run_evaluation(mode: str, limit: int = 60) -> Dict:
+async def run_evaluation(
+    mode: str, limit: int = 60, delay: float | None = None
+) -> Dict:
     dataset_path = Path(__file__).resolve().parent / "dataset.json"
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))[:limit]
+    if delay is None:
+        delay = 2.1 if mode == "live" else 0.0
 
     if mode == "offline":
         settings = Settings(
@@ -55,7 +59,12 @@ async def run_evaluation(mode: str, limit: int = 60) -> Dict:
     else:
         base = get_settings()
         settings = base.model_copy(
-            update={"demo_mode": True, "use_in_memory_demo_store": True}
+            update={
+                "demo_mode": True,
+                "use_in_memory_demo_store": True,
+                "llm_timeout_seconds": max(base.llm_timeout_seconds, 30.0),
+                "circuit_breaker_open_seconds": min(base.circuit_breaker_open_seconds, 20),
+            }
         )
 
     store = InMemoryDemoStore()
@@ -90,25 +99,26 @@ async def run_evaluation(mode: str, limit: int = 60) -> Dict:
             headers=item.get("headers", {}),
         )
         t0 = time.perf_counter()
-        result = await process_email_pipeline(
-            email=email,
-            user=user,
-            job_id=None,
-            store=store,
-            llm_router=router,
-            settings=settings,
-            dry_run=True,
-        )
-        # Re-run stage info cleanly using non-dry-run for exact stage_resolved & provider stats
-        saved = await process_email_pipeline(
-            email=email,
-            user=user,
-            job_id=None,
-            store=store,
-            llm_router=router,
-            settings=settings,
-            dry_run=False,
-        )
+        saved = None
+        max_attempts = 3 if mode == "live" else 1
+        for attempt in range(max_attempts):
+            try:
+                saved = await process_email_pipeline(
+                    email=email,
+                    user=user,
+                    job_id=None,
+                    store=store,
+                    llm_router=router,
+                    settings=settings,
+                    dry_run=True,
+                )
+                break
+            except AllProvidersUnavailableError:
+                if attempt + 1 >= max_attempts:
+                    raise
+                await store.reset_all_circuits()
+                await asyncio.sleep(10.0 * (attempt + 1))
+        assert saved is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(elapsed_ms)
 
@@ -123,6 +133,8 @@ async def run_evaluation(mode: str, limit: int = 60) -> Dict:
         else:
             prov = saved.get("llm_provider") or "unknown"
             provider_counts[prov] = provider_counts.get(prov, 0) + 1
+            if delay > 0:
+                await asyncio.sleep(delay)
 
         if pred != truth:
             mismatches.append(
@@ -135,7 +147,6 @@ async def run_evaluation(mode: str, limit: int = 60) -> Dict:
                     "subject": item["subject"],
                 }
             )
-        del result
 
     # Per-class precision, recall, F1
     metrics = {}
@@ -192,8 +203,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("offline", "live"), default="offline")
     parser.add_argument("--limit", type=int, default=60)
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=None,
+        help="Seconds to pause between Stage 2 LLM calls (default: 2.1 in live, 0.0 in offline).",
+    )
     args = parser.parse_args()
-    report = asyncio.run(run_evaluation(mode=args.mode, limit=args.limit))
+    report = asyncio.run(
+        run_evaluation(mode=args.mode, limit=args.limit, delay=args.delay)
+    )
     _print_scorecard(report)
 
 

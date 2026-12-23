@@ -595,7 +595,7 @@ tests/test_postgres_redis_integration.py::test_pg_redis_migrations_queue_locks_a
 ```
 *(Zero warnings. `test_postgres_redis_integration.py` skips locally without Docker and runs against real `postgres:16-alpine` + `redis:7-alpine` in `.github/workflows/ci.yml`.)*
 
-### 10.4 Offline Classification Eval Harness (`python -m evals.run_eval --mode offline`)
+### 10.4 Classification Eval Harness (`offline` + Verified `live` + Cloudflare Probe)
 ```text
 === MailSquish Eval Scorecard (mode=offline, n=60) ===
 Accuracy          : 90.0%
@@ -606,6 +606,40 @@ Stage 1 Hit Rate  : 25.0%
 Latency p50 / p95 : 6.8ms / 9.8ms
 Providers used    : {'demo-heuristic': 45}
 ```
+
+#### Cloudflare 3rd-Fallback 1-Shot Live Probe (`@cf/google/gemma-4-26b-a4b-it`)
+Replaced retired `@cf/meta/llama-3.2-3b-instruct` (HTTP 410 as of 2026-11-20) with `@cf/google/gemma-4-26b-a4b-it`; added `response_format: {"type": "json_object"}`, `temperature: 0.0`, dual `result.response` / `result.choices[0].message.content` parsing, and immediate circuit-open on HTTP `410`.
+```text
+model=@cf/google/gemma-4-26b-a4b-it configured=True
+latency_ms=16870.3
+valid_json=True
+bucket=urgent confidence=1.0 category=jobs
+summary=Acme Corp is inviting you to a technical interview for a Backend Engineer position.
+action_needed=Reply to confirm
+```
+
+#### Verified Live 60-Email Scorecard (`python -m evals.run_eval --mode live`, paced 1-call-per-email)
+```text
+=== MailSquish Eval Scorecard (mode=live, n=60) ===
+Accuracy          : 96.7%
+Urgent Recall     : 100.0%
+Useless Precision : 100.0%
+Macro F1          : 96.5%
+Stage 1 Hit Rate  : 25.0%
+Latency p50 / p95 : 1023.9ms / 9965.3ms
+Providers used    : {'groq': 30, 'gemini': 14, 'cloudflare': 1}
+
+Confusion Matrix (rows=truth, cols=pred):
+  truth/pred     urgent  interesting    useless
+      urgent         20            0          0
+ interesting          2           16          0
+     useless          0            0         22
+
+Mismatches (2):
+  - [i05] interesting -> urgent (stage2) | Update on your application for Software Engineer
+  - [i09] interesting -> urgent (stage2) | PR #482 comment: Looks good to me!
+```
+*(All 3 providers exercised live via circuit-breaker failover; 0 missed urgent emails, 0 false archives. Note: recommend setting `LLM_TIMEOUT_SECONDS=25` in Render so Cloudflare cold starts complete cleanly.)*
 
 ### 10.5 Frontend Verification (`lint`, `tsc`, `build`) & Scans
 ```text

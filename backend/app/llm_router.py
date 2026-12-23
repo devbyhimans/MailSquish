@@ -33,12 +33,14 @@ class ProviderCallError(Exception):
         status_code: Optional[int] = None,
         retry_after_seconds: Optional[int] = None,
         is_rate_limit: bool = False,
+        trip_immediately: bool = False,
     ) -> None:
         super().__init__(f"[{provider}] {message}")
         self.provider = provider
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
         self.is_rate_limit = is_rate_limit
+        self.trip_immediately = trip_immediately
 
 
 class AllProvidersUnavailableError(Exception):
@@ -254,6 +256,8 @@ class CloudflareProvider(LLMProvider):
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.0,
                 },
                 timeout=self.timeout,
             )
@@ -268,6 +272,14 @@ class CloudflareProvider(LLMProvider):
                 retry_after_seconds=_parse_retry_after(resp, self.default_open_seconds),
                 is_rate_limit=True,
             )
+        if resp.status_code == 410:
+            raise ProviderCallError(
+                self.name,
+                f"Model retired/gone (HTTP 410): {resp.text[:200]}",
+                status_code=410,
+                retry_after_seconds=self.default_open_seconds,
+                trip_immediately=True,
+            )
         if resp.status_code >= 500:
             raise ProviderCallError(
                 self.name, f"Server error HTTP {resp.status_code}", status_code=resp.status_code
@@ -279,7 +291,18 @@ class CloudflareProvider(LLMProvider):
                 status_code=resp.status_code,
             )
         data = resp.json()
-        response_payload = data["result"]["response"]
+        result = data.get("result") or {}
+        if "response" in result and result["response"] is not None:
+            response_payload = result["response"]
+        elif isinstance(result.get("choices"), list) and result["choices"]:
+            msg = result["choices"][0].get("message") or {}
+            response_payload = msg.get("content", "")
+        else:
+            raise ProviderCallError(
+                self.name,
+                "Unexpected Cloudflare response schema (missing result.response and result.choices)",
+                status_code=resp.status_code,
+            )
         if isinstance(response_payload, (dict, list)):
             return json.dumps(response_payload)
         return str(response_payload)
@@ -455,7 +478,7 @@ class LLMRouter:
                     )
                 except ProviderCallError as exc:
                     errors.append(str(exc))
-                    if exc.is_rate_limit:
+                    if exc.is_rate_limit or exc.trip_immediately:
                         open_for = (
                             exc.retry_after_seconds
                             or self.settings.circuit_breaker_open_seconds
